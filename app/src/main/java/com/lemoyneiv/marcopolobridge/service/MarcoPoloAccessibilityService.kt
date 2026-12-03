@@ -8,12 +8,15 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
+import androidx.core.content.ContextCompat
 import com.lemoyneiv.marcopolobridge.audio.AudioBridgeController
+import com.lemoyneiv.marcopolobridge.core.WatchedApp
 
 /**
- * Privacy-minimal foreground app detector (`canRetrieveWindowContent="false"`).
- * Observes `TYPE_WINDOW_STATE_CHANGED` solely to detect when Marco Polo
- * (`co.happybits.marcopolo`) enters or leaves the foreground while driving.
+ * Privacy-minimal foreground app detector (`canRetrieveWindowContent="false"`,
+ * `notificationTimeout="0"` so Home/Launcher transitions are never coalesced away).
+ * Observes `TYPE_WINDOW_STATE_CHANGED` plus screen/Keyguard unlock broadcasts solely to
+ * detect when Marco Polo or Speechify enters or leaves an unlocked foreground screen.
  */
 class MarcoPoloAccessibilityService : AccessibilityService() {
 
@@ -23,8 +26,9 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON -> controller.onScreenInteractiveChanged(true)
-                Intent.ACTION_SCREEN_OFF -> controller.onScreenInteractiveChanged(false)
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_SCREEN_OFF,
+                Intent.ACTION_USER_PRESENT -> controller.syncScreenInteractiveState()
             }
         }
     }
@@ -38,12 +42,13 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
-            androidx.core.content.ContextCompat.registerReceiver(
+            ContextCompat.registerReceiver(
                 this,
                 screenReceiver,
                 filter,
-                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_NOT_EXPORTED
             )
             screenReceiverRegistered = true
         }
@@ -53,6 +58,9 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
         val cls = event.className?.toString().orEmpty()
+
+        // Always keep Keyguard / screen-unlock state synchronized first
+        controller.syncScreenInteractiveState()
 
         // Ignore background Toasts or PopupWindows from other apps (e.g. Spotify/Maps toast)
         // so they never falsely look like the user switched away from Marco Polo or Speechify.
@@ -68,7 +76,7 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
         // Speechify has an optional floating "Voice Keyboard" dictation bubble that can appear
         // over other apps when tapping text fields. Only enter a watched app when the window
         // is full-screen or a declared Activity in its manifest.
-        val watched = com.lemoyneiv.marcopolobridge.core.WatchedApp.fromPackage(pkg)
+        val watched = WatchedApp.fromPackage(pkg)
         if (watched != null && controller.status.value.snapshot.foregroundApp != watched) {
             if (!event.isFullScreen &&
                 !cls.contains("Activity", ignoreCase = true) &&

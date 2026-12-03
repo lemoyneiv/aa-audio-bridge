@@ -29,21 +29,17 @@ class BridgePolicyTest {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
 
-        // Opening Speechify while it uses native Android Auto USAGE_MEDIA must NOT steal focus
-        // or open Bluetooth HFP SCO (which would pause Speechify and show "unavailable during a call").
         val spOpen = policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 5_000L)
         assertFalse(spOpen.shouldHoldBridge)
         assertFalse(spOpen.shouldEngageBtCommRoute)
         assertEquals(WatchedApp.SPEECHIFY, spOpen.foregroundApp)
         assertEquals("Speechify playing natively via Android Auto", spOpen.reason)
 
-        // If a non-AA speech/accessibility stream starts (USAGE_ASSISTANCE_ACCESSIBILITY), bridge engages
         val spSpeech = policy.onExternalAudioActiveChanged(true, 6_000L)
         assertTrue(spSpeech.shouldHoldBridge)
         assertTrue(spSpeech.shouldEngageBtCommRoute)
         assertEquals(WatchedApp.SPEECHIFY, spSpeech.activeApp)
 
-        // When non-AA speech ends, holds briefly across paragraph gap then releases completely
         val gap = policy.onExternalAudioActiveChanged(false, 10_000L)
         assertTrue(gap.shouldHoldBridge)
         assertTrue(gap.shouldEngageBtCommRoute)
@@ -55,58 +51,146 @@ class BridgePolicyTest {
     }
 
     @Test
-    fun `Marco Polo pauses AA music on open without fake call and engages BT HFP only while voice clip plays`() {
+    fun `Marco Polo stays passive while reading chat, bridges clips seamlessly across 10s hold, and auto-releases when done`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
 
-        // After 2.5s AA startup settle, opening Marco Polo holds AA media focus WITHOUT opening BT HFP SCO
-        val mpOpen = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        assertTrue(mpOpen.shouldHoldBridge)
+        // Opening Marco Polo just to read text / react does NOT mute Android Auto music
+        val mpOpen = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        assertFalse(mpOpen.shouldHoldBridge)
         assertFalse(mpOpen.shouldEngageBtCommRoute)
-        assertTrue(mpOpen.shouldPlaySilentMediaKeepalive)
-        assertEquals(WatchedApp.MARCO_POLO, mpOpen.activeApp)
+        assertEquals("Marco Polo open (waiting for voice playback)", mpOpen.reason)
 
-        // Video message starts playing (USAGE_VOICE_COMMUNICATION) -> engages BT HFP SCO immediately
-        val playing = policy.onExternalAudioActiveChanged(true, 5_000L)
-        assertTrue(playing.shouldHoldBridge)
-        assertTrue(playing.shouldEngageBtCommRoute)
-        assertFalse(playing.shouldPlaySilentMediaKeepalive)
+        // Video 1 starts playing -> immediately pauses AA music & opens Car BT HFP SCO
+        val playing1 = policy.onExternalAudioActiveChanged(true, 6_000L)
+        assertTrue(playing1.shouldHoldBridge)
+        assertTrue(playing1.shouldEngageBtCommRoute)
+        assertEquals(WatchedApp.MARCO_POLO, playing1.activeApp)
 
-        // Video message finishes while Marco Polo stays on screen -> holds SCO for 2.5s gap grace,
-        // then releases BT HFP SCO so the car exits call mode even with Marco Polo still open!
-        val clipEnded = policy.onExternalAudioActiveChanged(false, 15_000L)
-        assertTrue(clipEnded.shouldHoldBridge)
-        assertTrue(clipEnded.shouldEngageBtCommRoute)
-        assertEquals(2_500L, clipEnded.graceRemainingMs)
+        // Video 1 finishes while Marco Polo remains open -> keeps Car BT SCO & AA focus warm
+        // for 10s so tapping Video 2 five seconds later has zero 1.23s Gen5W call-mute!
+        val clip1Ended = policy.onExternalAudioActiveChanged(false, 15_000L)
+        assertTrue(clip1Ended.shouldHoldBridge)
+        assertTrue(clip1Ended.shouldEngageBtCommRoute)
+        assertEquals(10_000L, clip1Ended.graceRemainingMs)
 
-        val afterScoGrace = policy.evaluate(17_600L)
-        assertTrue(afterScoGrace.shouldHoldBridge)
-        assertFalse(afterScoGrace.shouldEngageBtCommRoute)
-        assertTrue(afterScoGrace.shouldPlaySilentMediaKeepalive)
+        // User taps Video 2 at +5s (t = 20_000L) -> SCO was already open!
+        val stillWarmAt5s = policy.evaluate(20_000L)
+        assertTrue(stillWarmAt5s.shouldHoldBridge)
+        assertTrue(stillWarmAt5s.shouldEngageBtCommRoute)
+
+        val playing2 = policy.onExternalAudioActiveChanged(true, 20_100L)
+        assertTrue(playing2.shouldHoldBridge)
+        assertTrue(playing2.shouldEngageBtCommRoute)
+
+        // Video 2 finishes at t = 28_000L, and user leaves phone open on dash mount ->
+        // auto-releases BOTH HFP SCO and AudioFocus 10s later so AA music resumes!
+        policy.onExternalAudioActiveChanged(false, 28_000L)
+        val autoReleased = policy.evaluate(38_100L)
+        assertFalse(autoReleased.shouldHoldBridge)
+        assertFalse(autoReleased.shouldEngageBtCommRoute)
     }
 
     @Test
-    fun `enforces AA startup settle window and clears manual hold on AA disconnect so car reconnect is never blocked`() {
+    fun `swiping Home or locking screen after a Marco Polo clip shortens 10s hold to 2s quick release`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 6_000L)
+
+        // Clip finishes at t = 10_000L (starts 10s inter-clip hold until 20_000L)
+        val clipEnded = policy.onExternalAudioActiveChanged(false, 10_000L)
+        assertEquals(10_000L, clipEnded.graceRemainingMs)
+
+        // User swipes Home at t = 11_000L -> shortens remaining hold to 2_000L (until 13_000L)!
+        val swipedHome = policy.onForegroundPackageChanged(
+            "com.google.android.apps.nexuslauncher",
+            11_000L
+        )
+        assertTrue(swipedHome.shouldHoldBridge)
+        assertEquals(2_000L, swipedHome.graceRemainingMs)
+
+        val released = policy.evaluate(13_100L)
+        assertFalse(released.shouldHoldBridge)
+        assertFalse(released.shouldEngageBtCommRoute)
+    }
+
+    @Test
+    fun `switching across many Marco Polo videos mid-playback never locks out Car Bluetooth to phone speaker`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        // Continuous active AudioTrack while user taps rapidly through Videos 1..10
+        policy.onExternalAudioActiveChanged(true, 5_100L)
+
+        val ioniq = CommDeviceCandidate(
+            id = 25,
+            type = CommDeviceCandidate.TYPE_BLUETOOTH_SCO,
+            name = "IONIQ 5"
+        )
+
+        // Simulate 8 rapid video-switch speakerphone overrides within 3 seconds
+        var t = 5_200L
+        repeat(8) {
+            assertTrue("Expected reassertion at t=$t", policy.shouldReassertBtRoute(2, ioniq, t))
+            t += 300L
+        }
+
+        // 9th override inside same 4s window is rate-limited...
+        assertFalse(policy.shouldReassertBtRoute(2, ioniq, t))
+
+        // ...AND once the 4s sliding window advances (withoutexternalAudioPlaying ever dropping
+        // to false!), Videos 4, 5, 6, ... immediately route to Car Bluetooth again!
+        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 9_500L))
+        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 11_000L))
+        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 13_000L))
+    }
+
+    @Test
+    fun `clears stale pre-drive foreground app when entering car with locked phone and ignores lockscreen wakes`() {
+        val policy = BridgePolicy()
+        policy.updateConfig(BridgeConfig(scoTiming = ScoTiming.ON_FOREGROUND), 500L)
+
+        // At home (AA disconnected): user opens Marco Polo, then locks phone in pocket
+        policy.onAndroidAutoConnectionChanged(false, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 2_000L)
+        policy.onScreenInteractiveChanged(false, 3_000L)
+        assertNull(policy.evaluate(3_100L).foregroundApp)
+
+        // Even if foregroundApp was somehow reported while locked, connecting AA while locked clears it
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 3_500L)
+        val aaConnectedLocked = policy.onAndroidAutoConnectionChanged(true, 10_000L)
+        assertNull(aaConnectedLocked.foregroundApp)
+        assertFalse(aaConnectedLocked.shouldHoldBridge)
+
+        // Bumpy wireless charger wakes display on Keyguard (still locked -> interactive=false)
+        val lockscreenWake = policy.onScreenInteractiveChanged(false, 20_000L)
+        assertFalse(lockscreenWake.shouldHoldBridge)
+        assertFalse(lockscreenWake.shouldEngageBtCommRoute)
+    }
+
+    @Test
+    fun `enforces 3s AA startup settle for BOTH focus and HFP SCO and clears manual hold on AA disconnect`() {
         val policy = BridgePolicy()
 
-        // Tapping Manual Hold before AA connects arms without engaging HFP SCO (so AA handshake isn't blocked)
         val armedBeforeAa = policy.setManualHold(true, 500L)
         assertFalse(armedBeforeAa.shouldHoldBridge)
         assertFalse(armedBeforeAa.shouldEngageBtCommRoute)
         assertTrue(armedBeforeAa.manualHold)
 
-        // AA connects at t=1000ms -> holds media focus, but waits 2500ms settle before opening HFP SCO
+        // AA connects at t=1000ms -> waits full 3000ms settle before grabbing focus OR opening SCO
+        // so FocusGuard's 400ms & 1800ms startup reclaims and AA music handshake finish undisturbed!
         val justConnected = policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        assertTrue(justConnected.shouldHoldBridge)
+        assertFalse(justConnected.shouldHoldBridge)
         assertFalse(justConnected.shouldEngageBtCommRoute)
-        assertEquals(2_500L, justConnected.graceRemainingMs)
+        assertEquals(3_000L, justConnected.graceRemainingMs)
 
-        // At t=3500ms settle completes -> HFP SCO engages cleanly after FocusGuard startup reclaim
-        val settled = policy.evaluate(3_500L)
+        // At t=4000ms settle completes -> Manual Hold engages cleanly
+        val settled = policy.evaluate(4_000L)
         assertTrue(settled.shouldHoldBridge)
         assertTrue(settled.shouldEngageBtCommRoute)
 
-        // Drive ends (AA disconnects) -> clears Manual Hold so next drive never starts in a fake call!
+        // Drive ends (AA disconnects) -> clears Manual Hold so next drive never starts in a fake call
         val disconnected = policy.onAndroidAutoConnectionChanged(false, 60_000L)
         assertFalse(disconnected.shouldHoldBridge)
         assertFalse(disconnected.shouldEngageBtCommRoute)
@@ -114,56 +198,63 @@ class BridgePolicyTest {
     }
 
     @Test
-    fun `ignores keyboard and systemui overlays while Marco Polo is open`() {
+    fun `tapping Play on Android Auto media yields cleanly even from Manual Hold or inter-clip grace`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
+        policy.setManualHold(true, 5_000L)
+        assertTrue(policy.evaluate(5_100L).shouldHoldBridge)
+
+        // User taps Play on Spotify on Android Auto -> yields Manual Hold instead of fighting back!
+        val yieldedManual = policy.onMediaAudioFocusLost(8_000L)
+        assertFalse(yieldedManual.manualHold)
+        assertFalse(yieldedManual.shouldHoldBridge)
+        assertFalse(yieldedManual.shouldEngageBtCommRoute)
+
+        // Also yields immediately during 10s Marco Polo inter-clip hold, then re-engages on next Polo
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 10_000L)
+        policy.onExternalAudioActiveChanged(true, 11_000L)
+        policy.onExternalAudioActiveChanged(false, 15_000L)
+        assertTrue(policy.evaluate(16_000L).shouldHoldBridge)
+
+        val yieldedClipHold = policy.onMediaAudioFocusLost(16_500L)
+        assertFalse(yieldedClipHold.shouldHoldBridge)
+        assertFalse(yieldedClipHold.shouldEngageBtCommRoute)
+
+        val nextPolo = policy.onExternalAudioActiveChanged(true, 22_000L)
+        assertTrue(nextPolo.shouldHoldBridge)
+        assertTrue(nextPolo.shouldEngageBtCommRoute)
+    }
+
+    @Test
+    fun `ignores keyboard and systemui overlays while Marco Polo is playing`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_200L)
 
         val keyboardSnap = policy.onForegroundPackageChanged(
             "com.google.android.inputmethod.latin",
-            4_500L
+            5_500L
         )
         assertTrue(keyboardSnap.shouldHoldBridge)
         assertEquals(WatchedApp.MARCO_POLO, keyboardSnap.foregroundApp)
 
-        val shadeSnap = policy.onForegroundPackageChanged("com.android.systemui", 5_000L)
+        val shadeSnap = policy.onForegroundPackageChanged("com.android.systemui", 6_000L)
         assertTrue(shadeSnap.shouldHoldBridge)
         assertEquals(WatchedApp.MARCO_POLO, shadeSnap.foregroundApp)
-    }
-
-    @Test
-    fun `holds through exit grace then releases cleanly when leaving Marco Polo with no audio playing`() {
-        val policy = BridgePolicy()
-        policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-
-        val leaveSnap = policy.onForegroundPackageChanged(
-            "com.google.android.apps.nexuslauncher",
-            5_000L
-        )
-        assertTrue(leaveSnap.shouldHoldBridge)
-        assertTrue(leaveSnap.inExitGrace)
-        assertEquals(WatchedApp.MARCO_POLO, leaveSnap.activeApp)
-
-        val afterGrace = policy.evaluate(7_100L)
-        assertFalse(afterGrace.shouldHoldBridge)
-        assertFalse(afterGrace.shouldEngageBtCommRoute)
-        assertFalse(afterGrace.inExitGrace)
-        assertNull(afterGrace.activeApp)
     }
 
     @Test
     fun `keeps playing long Polo or non-AA TTS stream if screen locks mid-playback and bridges paragraph gaps`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 4_000L)
-        policy.onExternalAudioActiveChanged(true, 4_500L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_500L)
 
         val screenOffSnap = policy.onScreenInteractiveChanged(false, 10_000L)
         assertTrue(screenOffSnap.shouldHoldBridge)
         assertTrue(screenOffSnap.shouldEngageBtCommRoute)
 
-        // Brief 1.2s synthesis gap between paragraphs while screen is off -> stays seamlessly open!
         val gapStart = policy.onExternalAudioActiveChanged(false, 30_000L)
         assertTrue(gapStart.shouldHoldBridge)
         assertTrue(gapStart.shouldEngageBtCommRoute)
@@ -174,10 +265,8 @@ class BridgePolicyTest {
         assertTrue(nextParagraph.shouldEngageBtCommRoute)
         assertFalse(nextParagraph.inExitGrace)
 
-        // Still playing 5 minutes later with screen off
         assertTrue(policy.evaluate(330_000L).shouldHoldBridge)
 
-        // Stream ends -> enters 2.5s playback gap grace, then releases completely
         val endSnap = policy.onExternalAudioActiveChanged(false, 345_000L)
         assertTrue(endSnap.shouldHoldBridge)
         assertFalse(policy.evaluate(347_600L).shouldHoldBridge)
@@ -188,13 +277,12 @@ class BridgePolicyTest {
     fun `latches non-AA speech in background when swiping Home and yields if user starts AA media`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        policy.onExternalAudioActiveChanged(true, 4_500L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_500L)
 
-        // User swipes Home while Polo keeps playing in background
         val homeSnap = policy.onForegroundPackageChanged(
             "com.google.android.apps.nexuslauncher",
-            5_000L
+            6_000L
         )
         assertTrue(homeSnap.shouldHoldBridge)
         assertTrue(homeSnap.shouldEngageBtCommRoute)
@@ -202,29 +290,10 @@ class BridgePolicyTest {
         assertEquals(WatchedApp.MARCO_POLO, homeSnap.backgroundLatchedApp)
         assertEquals(WatchedApp.MARCO_POLO, homeSnap.activeApp)
 
-        // If user taps Play on Speechify/Spotify on Android Auto screen -> yields background latch!
         val yielded = policy.onMediaAudioFocusLost(10_000L)
         assertFalse(yielded.shouldHoldBridge)
         assertFalse(yielded.shouldEngageBtCommRoute)
         assertNull(yielded.backgroundLatchedApp)
-    }
-
-    @Test
-    fun `yields idle Marco Polo foreground hold if user starts AA media, then re-engages when Polo plays`() {
-        val policy = BridgePolicy()
-        policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        assertTrue(policy.evaluate(4_100L).shouldHoldBridge)
-
-        // User taps Play on Spotify/Speechify on Android Auto while Marco Polo sits idle on phone
-        val yielded = policy.onMediaAudioFocusLost(5_000L)
-        assertFalse(yielded.shouldHoldBridge)
-        assertFalse(yielded.shouldEngageBtCommRoute)
-
-        // User then taps a Marco Polo video message -> re-engages automatically!
-        val playing = policy.onExternalAudioActiveChanged(true, 8_000L)
-        assertTrue(playing.shouldHoldBridge)
-        assertTrue(playing.shouldEngageBtCommRoute)
     }
 
     @Test
@@ -233,11 +302,12 @@ class BridgePolicyTest {
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
         policy.updateConfig(BridgeConfig(enableSpeechify = false, enableMarcoPolo = true), 1_200L)
 
-        val speechifySnap = policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 4_000L)
-        assertFalse(speechifySnap.shouldHoldBridge)
+        val speechifySnap = policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_200L)
+        assertFalse(policy.evaluate(5_300L).shouldHoldBridge)
         assertEquals(WatchedApp.SPEECHIFY, speechifySnap.foregroundApp)
 
-        val marcoSnap = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        val marcoSnap = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 6_000L)
         assertTrue(marcoSnap.shouldHoldBridge)
         assertEquals(WatchedApp.MARCO_POLO, marcoSnap.activeApp)
     }
@@ -246,32 +316,33 @@ class BridgePolicyTest {
     fun `manual release suppresses auto-hold only for current foreground visit`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        assertTrue(policy.evaluate(4_100L).shouldHoldBridge)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_200L)
+        assertTrue(policy.evaluate(5_300L).shouldHoldBridge)
 
-        // User taps "Release / Resume AA" while Marco Polo is still open
-        val released = policy.setManualHold(false, 5_000L)
+        val released = policy.setManualHold(false, 6_000L)
         assertFalse(released.shouldHoldBridge)
 
-        // Leaves Marco Polo and reopens it later -> auto-hold works again
-        policy.onForegroundPackageChanged("com.google.android.apps.nexuslauncher", 6_000L)
-        val reopened = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 9_000L)
-        assertTrue(reopened.shouldHoldBridge)
+        policy.onExternalAudioActiveChanged(false, 6_500L)
+        policy.onForegroundPackageChanged("com.google.android.apps.nexuslauncher", 7_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 9_000L)
+        val reopenedPlaying = policy.onExternalAudioActiveChanged(true, 9_500L)
+        assertTrue(reopenedPlaying.shouldHoldBridge)
     }
 
     @Test
     fun `yields immediately to cellular phone call and resumes afterward`() {
         val policy = BridgePolicy()
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        policy.onExternalAudioActiveChanged(true, 4_500L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 5_500L)
 
-        val ringing = policy.onAudioModeChanged(BridgePolicy.AUDIO_MODE_RINGTONE, 5_000L)
+        val ringing = policy.onAudioModeChanged(BridgePolicy.AUDIO_MODE_RINGTONE, 6_000L)
         assertFalse(ringing.shouldHoldBridge)
         assertFalse(ringing.shouldEngageBtCommRoute)
         assertTrue(ringing.yieldingToPhoneCall)
 
-        val inCall = policy.onAudioModeChanged(BridgePolicy.AUDIO_MODE_IN_CALL, 7_000L)
+        val inCall = policy.onAudioModeChanged(BridgePolicy.AUDIO_MODE_IN_CALL, 8_000L)
         assertFalse(inCall.shouldHoldBridge)
 
         val callEnded = policy.onAudioModeChanged(BridgePolicy.AUDIO_MODE_NORMAL, 20_000L)
@@ -304,65 +375,39 @@ class BridgePolicyTest {
         assertNotNull(chosen)
         assertEquals(25, chosen?.id)
 
-        // Explicit preference overrides default ranking
         policy.updateConfig(BridgeConfig(preferredBtIdentifier = "Watch"), 1_000L)
         val explicit = policy.selectTargetCommDevice(listOf(speaker, watch, ioniq))
         assertEquals(10, explicit?.id)
 
-        // Returns null if no Bluetooth comm device is available
         assertNull(policy.selectTargetCommDevice(listOf(speaker)))
     }
 
     @Test
-    fun `reasserts BT route against speakerphone override with debounce and rate-limit backoff`() {
-        val policy = BridgePolicy()
-        policy.onAndroidAutoConnectionChanged(true, 1_000L)
-        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
-        policy.onExternalAudioActiveChanged(true, 4_050L)
-
-        val ioniq = CommDeviceCandidate(
-            id = 25,
-            type = CommDeviceCandidate.TYPE_BLUETOOTH_SCO,
-            name = "IONIQ 5"
-        )
-
-        // Already routed to Ioniq 5 -> no reassertion needed
-        assertFalse(policy.shouldReassertBtRoute(25, ioniq, 4_100L))
-
-        // App switches to built-in speaker (id = 2) -> reassert!
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 4_200L))
-        // Duplicate callback 30 ms later is debounced
-        assertFalse(policy.shouldReassertBtRoute(2, ioniq, 4_230L))
-
-        // Up to MAX_REASSERTIONS_IN_WINDOW (5 total) allowed, then backs off cleanly
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 4_500L))
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 4_800L))
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 5_100L))
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 5_400L))
-        assertFalse(policy.shouldReassertBtRoute(2, ioniq, 5_700L))
-
-        // Starting a new clip resets backoff
-        policy.onExternalAudioActiveChanged(false, 8_000L)
-        policy.onExternalAudioActiveChanged(true, 11_000L)
-        assertTrue(policy.shouldReassertBtRoute(2, ioniq, 11_200L))
-    }
-
-    @Test
-    fun `ON_FOREGROUND timing opens BT route immediately for Marco Polo after AA settle`() {
+    fun `ON_FOREGROUND timing opens BT route immediately after AA settle and auto-releases if left idle on mount`() {
         val policy = BridgePolicy()
         policy.updateConfig(
             BridgeConfig(
                 routingMode = RoutingMode.SMART_AUTO,
-                scoTiming = ScoTiming.ON_FOREGROUND
+                scoTiming = ScoTiming.ON_FOREGROUND,
+                idleForegroundTimeoutMs = 45_000L
             ),
             500L
         )
         policy.onAndroidAutoConnectionChanged(true, 1_000L)
 
-        val opened = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 4_000L)
+        val opened = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
         assertTrue(opened.shouldHoldBridge)
         assertTrue(opened.shouldEngageBtCommRoute)
         assertFalse(opened.shouldPlaySilentMediaKeepalive)
+
+        // Sitting idle on dash mount for >45s without playing a video -> auto-releases!
+        val idleExpired = policy.evaluate(50_100L)
+        assertFalse(idleExpired.shouldHoldBridge)
+        assertFalse(idleExpired.shouldEngageBtCommRoute)
+
+        // Playing a video later immediately re-engages
+        val playing = policy.onExternalAudioActiveChanged(true, 55_000L)
+        assertTrue(playing.shouldHoldBridge)
+        assertTrue(playing.shouldEngageBtCommRoute)
     }
 }
-

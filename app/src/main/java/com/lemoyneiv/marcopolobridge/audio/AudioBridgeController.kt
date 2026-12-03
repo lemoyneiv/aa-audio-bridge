@@ -1,6 +1,7 @@
 package com.lemoyneiv.marcopolobridge.audio
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
@@ -45,6 +46,7 @@ class AudioBridgeController private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = ContextCompat.getMainExecutor(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -54,6 +56,7 @@ class AudioBridgeController private constructor(context: Context) {
     private val silentPlayer = SilentTrackPlayer()
 
     val projectionMonitor = CarProjectionMonitor(appContext) { connected ->
+        policy.onScreenInteractiveChanged(isScreenInteractiveAndUnlocked(), now())
         policy.onAndroidAutoConnectionChanged(connected, now())
         reconcile()
     }
@@ -65,35 +68,38 @@ class AudioBridgeController private constructor(context: Context) {
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val graceReconcileRunnable = Runnable { reconcile() }
-    private val followUpRouteRunnable = Runnable { verifyAndReassertBtRoute() }
+    private val debouncedSpeakerRecoveryRunnable = Runnable { recoverFromSpeakerOverride() }
+    private val followUpEarlyRunnable = Runnable { verifyAndReassertBtRoute() }
+    private val followUpLateRunnable = Runnable { verifyAndReassertBtRoute() }
+    private val focusLossVerifyRunnable = Runnable {
+        // If permanent AUDIOFOCUS_LOSS occurred and no non-AA voice/accessibility stream is
+        // actively playing 300ms later, an Android Auto media app (e.g. Spotify) claimed focus.
+        if (!policy.isExternalAudioPlaying()) {
+            focusYieldedToApp = null
+            policy.onMediaAudioFocusLost(now())
+            reconcile()
+        }
+    }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
             abandonMediaFocus()
             val snap = policy.evaluate(now())
-            when {
-                snap.manualHold -> {
-                    // User explicitly engaged Manual Hold -> keep holding media focus
-                    focusYieldedToApp = null
-                    mainHandler.postDelayed({
-                        if (policy.evaluate(now()).shouldHoldBridge && policy.evaluate(now()).manualHold) {
-                            requestMediaFocus(preferences.config.value)
-                        }
-                    }, 300L)
-                }
-                snap.foregroundApp != null && snap.shouldEngageBtCommRoute -> {
-                    // Watched app is actively routing non-AA speech and claimed media focus itself ->
-                    // avoid stealing focus back from it while keeping Car Bluetooth routing active.
-                    focusYieldedToApp = snap.foregroundApp
-                    Log.i(TAG, "${snap.foregroundApp.displayName} claimed media focus during active voice bridge")
-                }
-                else -> {
-                    // Bridge was only holding idle or in background and user started an Android Auto
-                    // media app (e.g. tapped Play on Speechify or Spotify on the car screen) -> yield!
-                    focusYieldedToApp = null
-                    policy.onMediaAudioFocusLost(now())
-                    reconcile()
-                }
+            if (!snap.manualHold && snap.foregroundApp != null && policy.isExternalAudioPlaying()) {
+                // Watched app is actively playing a non-AA voice stream and claimed focus itself ->
+                // keep Car Bluetooth routing open, and verify in 300ms that voice playback is still live
+                // (so tapping Play on Spotify on Android Auto still yields HFP SCO cleanly!).
+                focusYieldedToApp = snap.foregroundApp
+                Log.i(TAG, "${snap.foregroundApp.displayName} claimed media focus during active voice bridge")
+                mainHandler.removeCallbacks(focusLossVerifyRunnable)
+                mainHandler.postDelayed(focusLossVerifyRunnable, 300L)
+            } else {
+                // Driver started an Android Auto media app (e.g. tapped Play on Spotify or Speechify AA) ->
+                // always yield cleanly, including Manual Hold or inter-clip grace!
+                mainHandler.removeCallbacks(focusLossVerifyRunnable)
+                focusYieldedToApp = null
+                policy.onMediaAudioFocusLost(now())
+                reconcile()
             }
         }
     }
@@ -101,12 +107,14 @@ class AudioBridgeController private constructor(context: Context) {
     private val commDeviceChangedListener =
         AudioManager.OnCommunicationDeviceChangedListener { device ->
             mainHandler.post {
+                val snap = policy.evaluate(now())
                 val target = resolveTargetBtDevice()
-                if (policy.shouldReassertBtRoute(device?.id, target?.first, now())) {
-                    Log.i(TAG, "Speakerphone override detected (${device?.type}); re-asserting ${target?.first?.name}")
-                    applyBtCommunicationRoute(target?.second)
-                    mainHandler.removeCallbacks(followUpRouteRunnable)
-                    mainHandler.postDelayed(followUpRouteRunnable, 200L)
+                if (snap.shouldEngageBtCommRoute && target != null && device?.id != target.first.id) {
+                    // Coalesce back-to-back speakerphone resets (Marco Polo fires 2-3 during video
+                    // switches within ~50ms) into a single clean HFP route assertion so the car's
+                    // 1.23s MicomAudioService call-mute is never retriggered mid-clip.
+                    mainHandler.removeCallbacks(debouncedSpeakerRecoveryRunnable)
+                    mainHandler.postDelayed(debouncedSpeakerRecoveryRunnable, 80L)
                 }
                 publishStatus()
             }
@@ -126,14 +134,14 @@ class AudioBridgeController private constructor(context: Context) {
             val nextSnap = policy.onExternalAudioActiveChanged(externalActive, now())
             reconcile()
 
-            // When Marco Polo starts playing a new clip, refresh our MODE_IN_COMMUNICATION
-            // timestamp so our SetModeDeathHandler remains newer than Marco Polo's.
+            // Whenever Marco Polo starts or switches to a new video clip (even if the previous
+            // clip was still active), re-assert MODE_IN_COMMUNICATION so our SetModeDeathHandler
+            // stays at index 0 above Marco Polo's, and verify again after first-frame render.
             if (externalActive && nextSnap.shouldEngageBtCommRoute) {
                 val target = resolveTargetBtDevice()
                 if (target != null) {
-                    applyBtCommunicationRoute(target.second)
-                    mainHandler.removeCallbacks(followUpRouteRunnable)
-                    mainHandler.postDelayed(followUpRouteRunnable, 200L)
+                    applyBtCommunicationRoute(target.second, forceSet = false)
+                    scheduleFollowUpRouteChecks()
                 }
             } else if (prevSnap.shouldHoldBridge != nextSnap.shouldHoldBridge) {
                 publishStatus()
@@ -156,7 +164,7 @@ class AudioBridgeController private constructor(context: Context) {
 
     init {
         policy.updateConfig(preferences.config.value, now())
-        policy.onScreenInteractiveChanged(powerManager.isInteractive, now())
+        policy.onScreenInteractiveChanged(isScreenInteractiveAndUnlocked(), now())
         policy.onAudioModeChanged(audioManager.mode, now())
 
         runCatching {
@@ -178,6 +186,13 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
+    private fun isScreenInteractiveAndUnlocked(): Boolean {
+        val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
+        if (!interactive) return false
+        val locked = runCatching { keyguardManager.isKeyguardLocked }.getOrDefault(false)
+        return !locked
+    }
+
     fun onAccessibilityBoundChanged(bound: Boolean) {
         mainHandler.post {
             accessibilityServiceBound = bound
@@ -190,15 +205,15 @@ class AudioBridgeController private constructor(context: Context) {
 
     fun onForegroundWindowChanged(packageName: String?) {
         mainHandler.post {
-            policy.onScreenInteractiveChanged(powerManager.isInteractive, now())
+            policy.onScreenInteractiveChanged(isScreenInteractiveAndUnlocked(), now())
             policy.onForegroundPackageChanged(packageName, now())
             reconcile()
         }
     }
 
-    fun onScreenInteractiveChanged(interactive: Boolean) {
+    fun syncScreenInteractiveState() {
         mainHandler.post {
-            policy.onScreenInteractiveChanged(interactive, now())
+            policy.onScreenInteractiveChanged(isScreenInteractiveAndUnlocked(), now())
             reconcile()
         }
     }
@@ -219,7 +234,7 @@ class AudioBridgeController private constructor(context: Context) {
 
     fun refreshState() {
         mainHandler.post {
-            policy.onScreenInteractiveChanged(powerManager.isInteractive, now())
+            policy.onScreenInteractiveChanged(isScreenInteractiveAndUnlocked(), now())
             policy.onAudioModeChanged(audioManager.mode, now())
             reconcile()
         }
@@ -245,7 +260,8 @@ class AudioBridgeController private constructor(context: Context) {
             }
         } else {
             focusYieldedToApp = null
-            mainHandler.removeCallbacks(followUpRouteRunnable)
+            cancelPendingRouteChecks()
+            mainHandler.removeCallbacks(focusLossVerifyRunnable)
             releaseBtCommunicationRoute()
             silentPlayer.stopAll()
             abandonMediaFocus()
@@ -258,9 +274,10 @@ class AudioBridgeController private constructor(context: Context) {
             if (snap.shouldEngageBtCommRoute) {
                 val target = resolveTargetBtDevice()
                 silentPlayer.setVoicePrimerActive(true)
-                applyBtCommunicationRoute(target?.second)
+                applyBtCommunicationRoute(target?.second, forceSet = !commRouteEngaged)
                 commRouteEngaged = true
             } else {
+                cancelPendingRouteChecks()
                 releaseBtCommunicationRoute()
             }
         }
@@ -275,6 +292,36 @@ class AudioBridgeController private constructor(context: Context) {
         publishStatus()
     }
 
+    private fun cancelPendingRouteChecks() {
+        mainHandler.removeCallbacks(debouncedSpeakerRecoveryRunnable)
+        mainHandler.removeCallbacks(followUpEarlyRunnable)
+        mainHandler.removeCallbacks(followUpLateRunnable)
+    }
+
+    private fun scheduleFollowUpRouteChecks() {
+        mainHandler.removeCallbacks(followUpEarlyRunnable)
+        mainHandler.removeCallbacks(followUpLateRunnable)
+        mainHandler.postDelayed(followUpEarlyRunnable, 180L)
+        mainHandler.postDelayed(followUpLateRunnable, 550L)
+    }
+
+    private fun recoverFromSpeakerOverride() {
+        val snap = policy.evaluate(now())
+        if (!snap.shouldEngageBtCommRoute) return
+        val target = resolveTargetBtDevice() ?: return
+        val current = runCatching { audioManager.communicationDevice }.getOrNull()
+        if (current?.id != target.first.id) {
+            if (policy.shouldReassertBtRoute(current?.id, target.first, now())) {
+                Log.i(TAG, "Speakerphone override (${current?.type}); restoring ${target.first.name}")
+                commRouteEngaged = true
+                applyBtCommunicationRoute(target.second, forceSet = true)
+                mainHandler.removeCallbacks(followUpLateRunnable)
+                mainHandler.postDelayed(followUpLateRunnable, 350L)
+            }
+        }
+        publishStatus()
+    }
+
     private fun verifyAndReassertBtRoute() {
         val snap = policy.evaluate(now())
         if (!snap.shouldEngageBtCommRoute) return
@@ -282,13 +329,14 @@ class AudioBridgeController private constructor(context: Context) {
         val current = runCatching { audioManager.communicationDevice }.getOrNull()
         if (current?.id != target.first.id) {
             if (policy.shouldReassertBtRoute(current?.id, target.first, now())) {
-                applyBtCommunicationRoute(target.second)
+                commRouteEngaged = true
+                applyBtCommunicationRoute(target.second, forceSet = true)
             }
         }
         publishStatus()
     }
 
-    private fun applyBtCommunicationRoute(targetDevice: AudioDeviceInfo?) {
+    private fun applyBtCommunicationRoute(targetDevice: AudioDeviceInfo?, forceSet: Boolean) {
         runCatching {
             val currentMode = audioManager.mode
             if (currentMode != AudioManager.MODE_IN_CALL && currentMode != AudioManager.MODE_RINGTONE) {
@@ -296,7 +344,7 @@ class AudioBridgeController private constructor(context: Context) {
             }
             if (targetDevice != null) {
                 val currentComm = audioManager.communicationDevice
-                if (currentComm?.id != targetDevice.id) {
+                if (forceSet || currentComm?.id != targetDevice.id) {
                     val ok = audioManager.setCommunicationDevice(targetDevice)
                     Log.i(TAG, "setCommunicationDevice(${safeDeviceLabel(targetDevice)}) -> $ok")
                 }
@@ -338,12 +386,14 @@ class AudioBridgeController private constructor(context: Context) {
                 .build()
             val req = AudioFocusRequest.Builder(gainType)
                 .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
+                .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
                 .build()
-            audioManager.requestAudioFocus(req)
-            activeFocusRequest = req
+            val res = audioManager.requestAudioFocus(req)
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                activeFocusRequest = req
+            }
         }.onFailure { e ->
             Log.w(TAG, "Failed requesting media audio focus", e)
         }

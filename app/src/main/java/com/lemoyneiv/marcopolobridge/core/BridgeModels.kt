@@ -38,7 +38,7 @@ enum class WatchedApp(
 
 enum class RoutingMode {
     /**
-     * Pauses Android Auto media (holding AA MediaSession + AudioFocus) AND routes
+     * Pauses Android Auto media (holding transient AudioFocus) AND routes
      * Marco Polo / non-AA speech streams from the phone speaker to Car Bluetooth (HFP/BLE).
      */
     SMART_AUTO,
@@ -70,7 +70,9 @@ data class BridgeConfig(
     val preferredBtIdentifier: String = "",
     val exitGraceMs: Long = 2_000L,
     val playbackGapGraceMs: Long = 2_500L,
-    val aaConnectSettleMs: Long = 2_500L
+    val marcoPoloClipHoldMs: Long = 10_000L,
+    val idleForegroundTimeoutMs: Long = 45_000L,
+    val aaConnectSettleMs: Long = 3_000L
 ) {
     fun isAppEnabled(app: WatchedApp): Boolean = when (app) {
         WatchedApp.MARCO_POLO -> enableMarcoPolo
@@ -114,4 +116,3 @@ data class PolicySnapshot(
     val targetAppForeground: Boolean
         get() = foregroundApp != null
 }
-

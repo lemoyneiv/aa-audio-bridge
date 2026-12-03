@@ -18,17 +18,20 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media.MediaBrowserServiceCompat
-import androidx.media.app.NotificationCompat.MediaStyle
-import androidx.media.session.MediaButtonReceiver
 import com.lemoyneiv.marcopolobridge.R
 import com.lemoyneiv.marcopolobridge.audio.AudioBridgeController
 import com.lemoyneiv.marcopolobridge.core.RoutingMode
 import com.lemoyneiv.marcopolobridge.ui.MainActivity
 
 /**
- * Exposes a distraction-safe Android Auto media source (`MediaBrowserServiceCompat` +
- * `MediaSessionCompat`) and manages the `mediaPlayback` foreground notification while
- * the bridge is actively holding car audio for Marco Polo.
+ * Hosts the `mediaPlayback` foreground notification while the bridge is actively routing
+ * voice audio, and provides optional distraction-safe manual Hold/Release browse items inside
+ * Android Auto WITHOUT ever marking its `MediaSessionCompat` active or `STATE_PLAYING`.
+ *
+ * Keeping `mediaSession.isActive = false` and `STATE_NONE` guarantees Android Auto (`Gearhead`)
+ * never evicts Spotify / YouTube Music / Speechify from the car's active media player card
+ * (preserving instant `AUDIOFOCUS_GAIN_TRANSIENT` music auto-resume on release) and never
+ * auto-resumes `Car Audio Bridge` via `onPlay()` at the start of the next drive.
  */
 class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
 
@@ -38,7 +41,8 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
 
     private val sessionCallback = object : MediaSessionCompat.Callback() {
         override fun onPlay() {
-            controller.setManualHold(true)
+            // Intentional no-op: Android Auto's startup media auto-resume and generic steering-wheel
+            // Play presses invoke onPlay(); ignoring generic onPlay() prevents phantom Manual Hold.
         }
 
         override fun onPause() {
@@ -50,13 +54,14 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         }
 
         override fun onPlayFromSearch(query: String?, extras: Bundle?) {
-            val q = query.orEmpty()
+            val q = query.orEmpty().trim()
             if (q.contains("release", ignoreCase = true) ||
                 q.contains("stop", ignoreCase = true) ||
-                q.contains("resume", ignoreCase = true)
+                q.contains("resume", ignoreCase = true) ||
+                q.contains("off", ignoreCase = true)
             ) {
                 controller.setManualHold(false)
-            } else {
+            } else if (q.isNotEmpty()) {
                 controller.setManualHold(true)
             }
         }
@@ -97,7 +102,7 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         sessionToken = mediaSession.sessionToken
 
         val st = controller.status.value
-        updateMediaSession(
+        updateMediaSessionPassive(
             st.snapshot.shouldHoldBridge,
             st.snapshot.activeApp?.displayName,
             st.snapshot.reason
@@ -105,7 +110,6 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        MediaButtonReceiver.handleIntent(mediaSession, intent)
         when (intent?.action) {
             ACTION_RELEASE_HOLD -> {
                 controller.setManualHold(false)
@@ -124,7 +128,7 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
     }
 
     private fun applyForegroundAndSession(active: Boolean, appName: String?, reason: String) {
-        updateMediaSession(active, appName, reason)
+        updateMediaSessionPassive(active, appName, reason)
         notifyChildrenChanged(ROOT_ID)
         if (active) {
             val notification = buildNotification(appName, reason)
@@ -150,20 +154,20 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         }
     }
 
-    private fun updateMediaSession(active: Boolean, appName: String?, subtitle: String) {
-        mediaSession.isActive = active
+    private fun updateMediaSessionPassive(active: Boolean, appName: String?, subtitle: String) {
+        // Never set isActive = true or STATE_PLAYING: Gearhead must keep the driver's real
+        // music app (Spotify, YouTube Music, Speechify AA) in the active Android Auto media slot.
+        mediaSession.isActive = false
         val playbackState = PlaybackStateCompat.Builder()
             .setActions(
-                PlaybackStateCompat.ACTION_PLAY or
-                    PlaybackStateCompat.ACTION_PAUSE or
-                    PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_PAUSE or
                     PlaybackStateCompat.ACTION_STOP or
                     PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
             )
             .setState(
-                if (active) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                PlaybackStateCompat.STATE_NONE,
                 PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
-                if (active) 1.0f else 0.0f
+                0.0f
             )
             .build()
         mediaSession.setPlaybackState(playbackState)
@@ -177,11 +181,11 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         val metadata = MediaMetadataCompat.Builder()
             .putString(
                 MediaMetadataCompat.METADATA_KEY_TITLE,
-                if (active) activeTitle else "Car Audio Bridge (Idle)"
+                if (active) activeTitle else "Car Audio Bridge (Standby)"
             )
             .putString(
                 MediaMetadataCompat.METADATA_KEY_ARTIST,
-                if (active) "Routing to $btName • AA Music Paused" else subtitle
+                if (active) "Routing to $btName" else subtitle
             )
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Marco Polo & Speechify Bridge")
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, -1L)
@@ -292,11 +296,6 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
                 "Release / Resume AA",
                 releaseIntent
             )
-            .setStyle(
-                MediaStyle()
-                    .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0)
-            )
             .build()
     }
 
@@ -375,4 +374,3 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         }
     }
 }
-
