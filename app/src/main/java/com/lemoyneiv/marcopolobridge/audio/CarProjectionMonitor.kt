@@ -6,6 +6,8 @@ import android.os.Looper
 import android.util.Log
 import androidx.car.app.connection.CarConnection
 import androidx.lifecycle.Observer
+import com.lemoyneiv.marcopolobridge.core.DiagnosticFormat
+import com.lemoyneiv.marcopolobridge.diagnostics.BridgeDiagnosticLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,8 @@ class CarProjectionMonitor(
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val diag = BridgeDiagnosticLogger.getInstance(appContext)
+    private var lastRawState: Int? = null
 
     private var carConnection: CarConnection? = null
 
@@ -31,7 +35,15 @@ class CarProjectionMonitor(
         val connected =
             (connectionState == CarConnection.CONNECTION_TYPE_PROJECTION ||
                 connectionState == CarConnection.CONNECTION_TYPE_NATIVE)
-        if (_isConnected.value != connected) {
+        val changed = _isConnected.value != connected
+        if (lastRawState != connectionState || changed) {
+            lastRawState = connectionState
+            diag.log(
+                "PROJECTION",
+                "CarConnection=${DiagnosticFormat.carConnectionTypeName(connectionState)} -> connected=$connected (changed=$changed)"
+            )
+        }
+        if (changed) {
             _isConnected.value = connected
             onConnectionChanged(connected)
         }
@@ -46,6 +58,7 @@ class CarProjectionMonitor(
                 conn.type.observeForever(observer)
             }.onFailure { e ->
                 Log.w(TAG, "Unable to observe CarConnection provider", e)
+                diag.log("PROJECTION", "Failed observing CarConnection: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }

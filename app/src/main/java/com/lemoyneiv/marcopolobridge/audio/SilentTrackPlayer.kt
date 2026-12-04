@@ -1,9 +1,14 @@
 package com.lemoyneiv.marcopolobridge.audio
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import com.lemoyneiv.marcopolobridge.core.DiagnosticFormat
 
 /**
  * Generates zero-CPU, zero-amplitude PCM16 silent tracks using [AudioTrack.MODE_STATIC] looping:
@@ -17,9 +22,25 @@ import android.util.Log
  *    Holds Android Auto's media sink open when Bluetooth SCO is not active so AA media apps
  *    (Spotify, YouTube Music, Audible) do not hijack focus between video messages.
  */
-class SilentTrackPlayer {
+class SilentTrackPlayer(
+    private val callbackHandler: Handler = Handler(Looper.getMainLooper()),
+    private val describeDevice: (AudioDeviceInfo?) -> String = { dev ->
+        if (dev == null) "null" else "id=${dev.id} ${DiagnosticFormat.audioDeviceTypeName(dev.type)}"
+    },
+    private val onDiagnosticEvent: ((String) -> Unit)? = null
+) {
     private var voicePrimerTrack: AudioTrack? = null
     private var mediaKeepaliveTrack: AudioTrack? = null
+
+    private val voiceRoutingListener = AudioRouting.OnRoutingChangedListener { router ->
+        val routed = runCatching { router?.routedDevice }.getOrNull()
+        onDiagnosticEvent?.invoke("voicePrimer routedDevice changed -> [${describeDevice(routed)}]")
+    }
+
+    private val mediaRoutingListener = AudioRouting.OnRoutingChangedListener { router ->
+        val routed = runCatching { router?.routedDevice }.getOrNull()
+        onDiagnosticEvent?.invoke("mediaKeepalive routedDevice changed -> [${describeDevice(routed)}]")
+    }
 
     @Volatile
     var isVoicePrimerPlaying: Boolean = false
@@ -72,27 +93,38 @@ class SilentTrackPlayer {
             val silence = ByteArray(bufferBytes)
             track.write(silence, 0, silence.size)
             track.setLoopPoints(0, frameCount, -1)
+            track.addOnRoutingChangedListener(voiceRoutingListener, callbackHandler)
             track.play()
 
             voicePrimerTrack = track
             isVoicePrimerPlaying = true
+            val routed = runCatching { track.routedDevice }.getOrNull()
+            onDiagnosticEvent?.invoke(
+                "voicePrimer started (session=${track.audioSessionId}, state=${DiagnosticFormat.playStateName(track.playState)}, initialRoute=[${describeDevice(routed)}])"
+            )
         }.onFailure { e ->
             Log.w(TAG, "Failed to start voice primer track", e)
             isVoicePrimerPlaying = false
+            onDiagnosticEvent?.invoke("voicePrimer FAILED to start: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     @Synchronized
     private fun stopVoicePrimer() {
+        val wasPlaying = isVoicePrimerPlaying
         isVoicePrimerPlaying = false
         val track = voicePrimerTrack ?: return
         voicePrimerTrack = null
+        runCatching { track.removeOnRoutingChangedListener(voiceRoutingListener) }
         runCatching {
             if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                 track.stop()
             }
         }
         runCatching { track.release() }
+        if (wasPlaying) {
+            onDiagnosticEvent?.invoke("voicePrimer stopped")
+        }
     }
 
     @Synchronized
@@ -128,33 +160,59 @@ class SilentTrackPlayer {
             val silence = ByteArray(bufferBytes)
             track.write(silence, 0, silence.size)
             track.setLoopPoints(0, frameCount, -1)
+            track.addOnRoutingChangedListener(mediaRoutingListener, callbackHandler)
             track.play()
 
             mediaKeepaliveTrack = track
             isMediaKeepalivePlaying = true
+            val routed = runCatching { track.routedDevice }.getOrNull()
+            onDiagnosticEvent?.invoke(
+                "mediaKeepalive started (session=${track.audioSessionId}, state=${DiagnosticFormat.playStateName(track.playState)}, initialRoute=[${describeDevice(routed)}])"
+            )
         }.onFailure { e ->
             Log.w(TAG, "Failed to start media keepalive track", e)
             isMediaKeepalivePlaying = false
+            onDiagnosticEvent?.invoke("mediaKeepalive FAILED to start: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     @Synchronized
     private fun stopMediaKeepalive() {
+        val wasPlaying = isMediaKeepalivePlaying
         isMediaKeepalivePlaying = false
         val track = mediaKeepaliveTrack ?: return
         mediaKeepaliveTrack = null
+        runCatching { track.removeOnRoutingChangedListener(mediaRoutingListener) }
         runCatching {
             if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                 track.stop()
             }
         }
         runCatching { track.release() }
+        if (wasPlaying) {
+            onDiagnosticEvent?.invoke("mediaKeepalive stopped")
+        }
     }
 
     @Synchronized
     fun stopAll() {
         stopVoicePrimer()
         stopMediaKeepalive()
+    }
+
+    @Synchronized
+    fun describeTracks(): String {
+        val vp = voicePrimerTrack?.let { t ->
+            val st = runCatching { DiagnosticFormat.playStateName(t.playState) }.getOrDefault("?")
+            val rt = runCatching { describeDevice(t.routedDevice) }.getOrDefault("?")
+            "active($st, route=[$rt])"
+        } ?: "off"
+        val mk = mediaKeepaliveTrack?.let { t ->
+            val st = runCatching { DiagnosticFormat.playStateName(t.playState) }.getOrDefault("?")
+            val rt = runCatching { describeDevice(t.routedDevice) }.getOrDefault("?")
+            "active($st, route=[$rt])"
+        } ?: "off"
+        return "voicePrimer=$vp, mediaKeepalive=$mk"
     }
 
     companion object {

@@ -43,33 +43,39 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         override fun onPlay() {
             // Intentional no-op: Android Auto's startup media auto-resume and generic steering-wheel
             // Play presses invoke onPlay(); ignoring generic onPlay() prevents phantom Manual Hold.
+            controller.diagnostics.log("AA_CARD", "MediaSession.onPlay() ignored (passive session)")
         }
 
         override fun onPause() {
-            controller.setManualHold(false)
+            controller.diagnostics.log("AA_CARD", "MediaSession.onPause()")
+            controller.setManualHold(false, source = "aaCard.onPause")
         }
 
         override fun onStop() {
-            controller.setManualHold(false)
+            controller.diagnostics.log("AA_CARD", "MediaSession.onStop()")
+            controller.setManualHold(false, source = "aaCard.onStop")
         }
 
         override fun onPlayFromSearch(query: String?, extras: Bundle?) {
             val q = query.orEmpty().trim()
+            controller.diagnostics.log("AA_CARD", "MediaSession.onPlayFromSearch(query=\"$q\")")
             if (q.contains("release", ignoreCase = true) ||
                 q.contains("stop", ignoreCase = true) ||
                 q.contains("resume", ignoreCase = true) ||
                 q.contains("off", ignoreCase = true)
             ) {
-                controller.setManualHold(false)
+                controller.setManualHold(false, source = "aaCard.voiceSearchRelease")
             } else if (q.isNotEmpty()) {
-                controller.setManualHold(true)
+                controller.setManualHold(true, source = "aaCard.voiceSearchHold")
             }
         }
 
         override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
+            controller.diagnostics.log("AA_CARD", "MediaSession.onPlayFromMediaId(mediaId=$mediaId)")
             when (mediaId) {
-                MEDIA_ID_HOLD -> controller.setManualHold(true)
-                MEDIA_ID_RELEASE -> controller.setManualHold(false)
+                MEDIA_ID_HOLD -> controller.setManualHold(true, source = "aaBrowse.hold")
+                MEDIA_ID_RELEASE -> controller.setManualHold(false, source = "aaBrowse.release")
+                MEDIA_ID_MARK_LOG -> controller.recordDiagnosticMarker("AndroidAutoBrowseCard")
                 MEDIA_ID_MODE_SMART -> {
                     controller.preferences.setRoutingMode(RoutingMode.SMART_AUTO)
                     notifyChildrenChanged(ROOT_ID)
@@ -112,10 +118,10 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_RELEASE_HOLD -> {
-                controller.setManualHold(false)
+                controller.setManualHold(false, source = "notification.release")
             }
             ACTION_ACTIVATE_HOLD -> {
-                controller.setManualHold(true)
+                controller.setManualHold(true, source = "notification.activate")
             }
             ACTION_SYNC_STATE -> {
                 val active = intent.getBooleanExtra(EXTRA_ACTIVE, false)
@@ -139,13 +145,18 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 )
+                if (!inForeground) {
+                    controller.diagnostics.log("AA_CARD", "Foreground mediaPlayback service active (app=$appName, reason=\"$reason\")")
+                }
                 inForeground = true
             }.onFailure { e ->
                 Log.w(TAG, "Unable to enter foreground mediaPlayback state", e)
+                controller.diagnostics.log("AA_CARD", "Failed startForeground: ${e.javaClass.simpleName}: ${e.message}")
             }
         } else {
             if (inForeground) {
                 inForeground = false
+                controller.diagnostics.log("AA_CARD", "Stopping foreground mediaPlayback service")
                 runCatching {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 }
@@ -198,6 +209,7 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         clientUid: Int,
         rootHints: Bundle?
     ): BrowserRoot {
+        controller.diagnostics.log("AA_CARD", "onGetRoot(clientPkg=$clientPackageName, uid=$clientUid)")
         return BrowserRoot(ROOT_ID, null)
     }
 
@@ -224,6 +236,11 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
                 id = MEDIA_ID_RELEASE,
                 title = "Release Audio & Resume Music",
                 subtitle = "Hands audio focus back to your previous Android Auto app"
+            ),
+            buildPlayableItem(
+                id = MEDIA_ID_MARK_LOG,
+                title = "Log Audio Issue Snapshot",
+                subtitle = "Records live audio & Bluetooth routing state into the app's diagnostic log"
             ),
             buildPlayableItem(
                 id = MEDIA_ID_MODE_SMART,
@@ -327,6 +344,7 @@ class BridgeMediaBrowserService : MediaBrowserServiceCompat() {
         private const val ROOT_ID = "root"
         private const val MEDIA_ID_HOLD = "action_hold"
         private const val MEDIA_ID_RELEASE = "action_release"
+        private const val MEDIA_ID_MARK_LOG = "action_mark_log"
         private const val MEDIA_ID_MODE_SMART = "mode_smart"
         private const val MEDIA_ID_MODE_AA_ONLY = "mode_aa_only"
 

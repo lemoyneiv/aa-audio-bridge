@@ -22,13 +22,18 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
 
     private lateinit var controller: AudioBridgeController
     private var screenReceiverRegistered = false
+    private var lastLoggedWindowKey: String = ""
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
+            val action = intent?.action ?: return
+            when (action) {
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_SCREEN_OFF,
-                Intent.ACTION_USER_PRESENT -> controller.syncScreenInteractiveState()
+                Intent.ACTION_USER_PRESENT -> {
+                    val shortName = action.substringAfterLast('.')
+                    controller.syncScreenInteractiveState("broadcast:$shortName")
+                }
             }
         }
     }
@@ -60,7 +65,7 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
         val cls = event.className?.toString().orEmpty()
 
         // Always keep Keyguard / screen-unlock state synchronized first
-        controller.syncScreenInteractiveState()
+        controller.syncScreenInteractiveState("windowEvent")
 
         // Ignore background Toasts or PopupWindows from other apps (e.g. Spotify/Maps toast)
         // so they never falsely look like the user switched away from Marco Polo or Speechify.
@@ -82,8 +87,22 @@ class MarcoPoloAccessibilityService : AccessibilityService() {
                 !cls.contains("Activity", ignoreCase = true) &&
                 !isDeclaredActivity(pkg, cls)
             ) {
+                controller.diagnostics.log(
+                    "A11Y",
+                    "Ignored non-activity window for ${watched.displayName}: pkg=$pkg cls=$cls fullScreen=${event.isFullScreen}"
+                )
                 return
             }
+        }
+
+        val winKey = if (watched != null) "$pkg/$cls/${event.isFullScreen}" else pkg
+        if (winKey != lastLoggedWindowKey) {
+            lastLoggedWindowKey = winKey
+            val overlay = com.lemoyneiv.marcopolobridge.core.BridgePolicy.isTransientOverlay(pkg)
+            controller.diagnostics.log(
+                "A11Y",
+                "Window state -> pkg=$pkg cls=$cls fullScreen=${event.isFullScreen} watched=${watched?.name ?: "none"} transientOverlay=$overlay"
+            )
         }
 
         controller.onForegroundWindowChanged(pkg)

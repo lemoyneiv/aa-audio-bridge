@@ -30,7 +30,7 @@ When connected to Wireless Android Auto on a Pixel phone:
 
 ## One-Time Pixel 8 Setup (~60 Seconds)
 
-1. **Install the APK** (`car-audio-bridge-v1.3.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
+1. **Install the APK** (`car-audio-bridge-v1.4.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
 2. Open **Car Audio Bridge** and follow the setup card:
    - **Step 1 — Grant Permissions**: Tap **Grant Permissions** to allow **Nearby devices** (`BLUETOOTH_CONNECT`) and **Notifications**.
    - **Step 2 — Enable Auto-Detect (Accessibility)**:
@@ -39,6 +39,18 @@ When connected to Wireless Android Auto on a Pixel phone:
    - **Step 4 — Optional Android Auto Car Screen Tile**: To also show manual Hold/Release browse items directly on the Ioniq 5's Android Auto screen, open **Android Auto Settings** → scroll to the bottom and tap **Version** 10 times → tap top-right **⋮** → **Developer settings** → check **Unknown sources**.
 
 You can also add the **Car Audio Bridge** Quick Settings tile in the Pixel notification shade for 1-tap manual control anytime.
+
+## Offline Diagnostics & Flight Recorder (`v1.4.0+`)
+
+- Continuously records a bounded (`1 MB` rotating) local event timeline covering:
+  - Decoded `AudioPlaybackConfiguration` and `AudioRecordingConfiguration` stream attributes (`usage`, `contentType`, `flags`, `allowedCapturePolicy`)
+  - Physical `AudioTrack` output routing (`AudioRouting.OnRoutingChangedListener`) for both `USAGE_VOICE_COMMUNICATION` and `USAGE_MEDIA`
+  - `AudioManager` mode, `communicationDevice` changes, speakerphone override re-assertions, stream volumes, and `AudioFocus` transitions
+  - Bluetooth HFP eSCO (`ACTION_SCO_AUDIO_STATE_UPDATED` / `BluetoothHeadset.isAudioConnected`) and A2DP profile states (with hardware MAC octets automatically redacted)
+  - `CarConnection` projection states, `KeyguardManager` lockscreen state, `AccessibilityService` foreground transitions, and Android Auto `MediaSession` actions
+- **Capture & Export**:
+  - Tap **Log Audio Issue Snapshot** directly on the Android Auto browse screen (or **Mark Issue** in the phone app) to stamp a live audio/Bluetooth routing dump at the exact moment an issue occurs.
+  - Tap **Share Log** (or **Save** / **Copy**) in the **Diagnostics & Flight Recorder** card to export `car-audio-bridge-log-<timestamp>.txt` completely offline via Android's system share sheet.
 
 ## Building & Testing
 

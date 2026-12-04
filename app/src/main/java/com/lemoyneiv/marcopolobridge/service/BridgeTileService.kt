@@ -20,7 +20,7 @@ class BridgeTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val controller = AudioBridgeController.getInstance(this)
-        controller.toggleManualHold()
+        controller.toggleManualHold(source = "qsTile")
         refreshTile()
     }
 

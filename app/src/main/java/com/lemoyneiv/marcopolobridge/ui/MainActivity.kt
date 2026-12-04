@@ -1,6 +1,8 @@
 package com.lemoyneiv.marcopolobridge.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -18,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
@@ -28,11 +31,18 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.lemoyneiv.marcopolobridge.R
 import com.lemoyneiv.marcopolobridge.audio.AudioBridgeController
 import com.lemoyneiv.marcopolobridge.audio.BridgeRuntimeStatus
+import com.lemoyneiv.marcopolobridge.core.DiagnosticFormat
+import com.lemoyneiv.marcopolobridge.core.DiagnosticLogStats
 import com.lemoyneiv.marcopolobridge.core.RoutingMode
 import com.lemoyneiv.marcopolobridge.core.ScoTiming
 import com.lemoyneiv.marcopolobridge.core.WatchedApp
+import com.lemoyneiv.marcopolobridge.diagnostics.BridgeDiagnosticLogger
 import com.lemoyneiv.marcopolobridge.service.MarcoPoloAccessibilityService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.charset.StandardCharsets
 
 class MainActivity : AppCompatActivity() {
 
@@ -44,6 +54,14 @@ class MainActivity : AppCompatActivity() {
     ) {
         controller.refreshState()
         updateSetupChecklist()
+    }
+
+    private val saveLogLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            saveDiagnosticReportToUri(uri)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,8 +89,15 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                controller.status.collect { st ->
-                    renderStatus(st)
+                launch {
+                    controller.status.collect { st ->
+                        renderStatus(st)
+                    }
+                }
+                launch {
+                    controller.diagnostics.stats.collect { logStats ->
+                        renderLogStats(logStats)
+                    }
                 }
             }
         }
@@ -86,15 +111,48 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindActions() {
         findViewById<MaterialButton>(R.id.btnManualToggle).setOnClickListener {
-            controller.toggleManualHold()
+            controller.toggleManualHold(source = "mainActivityButton")
         }
 
         findViewById<MaterialButton>(R.id.btnOpenMarcoPolo).setOnClickListener {
-            launchWatchedApp(com.lemoyneiv.marcopolobridge.core.WatchedApp.MARCO_POLO)
+            launchWatchedApp(WatchedApp.MARCO_POLO)
         }
 
         findViewById<MaterialButton>(R.id.btnOpenSpeechify).setOnClickListener {
-            launchWatchedApp(com.lemoyneiv.marcopolobridge.core.WatchedApp.SPEECHIFY)
+            launchWatchedApp(WatchedApp.SPEECHIFY)
+        }
+
+        findViewById<MaterialButton>(R.id.btnShareLog).setOnClickListener {
+            shareDiagnosticReport()
+        }
+
+        findViewById<MaterialButton>(R.id.btnMarkIssue).setOnClickListener {
+            controller.recordDiagnosticMarker("MainActivityButton")
+            Toast.makeText(
+                this,
+                "Captured live audio & Bluetooth snapshot into log.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        findViewById<MaterialButton>(R.id.btnSaveLog).setOnClickListener {
+            val fileName = "car-audio-bridge-log-${BridgeDiagnosticLogger.exportTimestampSuffix()}.txt"
+            saveLogLauncher.launch(fileName)
+        }
+
+        findViewById<MaterialButton>(R.id.btnCopyLog).setOnClickListener {
+            copyDiagnosticReportToClipboard()
+        }
+
+        findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Clear Diagnostic Log?")
+                .setMessage("Deletes previously recorded diagnostic timeline entries from this phone.")
+                .setPositiveButton("Clear") { _, _ ->
+                    controller.diagnostics.clearLogs()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
 
         findViewById<MaterialButton>(R.id.btnGrantPermissions).setOnClickListener {
@@ -182,7 +240,117 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchWatchedApp(app: com.lemoyneiv.marcopolobridge.core.WatchedApp) {
+    private fun renderLogStats(stats: DiagnosticLogStats) {
+        val lastSuffix = stats.lastEventWallTime?.let { " • Last: $it" } ?: ""
+        findViewById<TextView>(R.id.txtLogStats).text =
+            "Recorded events: ${stats.entryCount} (${DiagnosticFormat.formatBytes(stats.totalBytes)})$lastSuffix"
+
+        val lines = stats.tailText.lines()
+        val compactTail = if (lines.size > MAX_PREVIEW_LINES) {
+            lines.takeLast(MAX_PREVIEW_LINES).joinToString("\n")
+        } else {
+            stats.tailText
+        }
+        findViewById<TextView>(R.id.txtLogPreview).text = compactTail
+    }
+
+    private fun shareDiagnosticReport() {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val report = controller.buildDiagnosticReport()
+                    val sharedDir = File(cacheDir, "shared_logs").apply { mkdirs() }
+                    sharedDir.listFiles()?.forEach { old -> runCatching { old.delete() } }
+
+                    val ts = BridgeDiagnosticLogger.exportTimestampSuffix()
+                    val outFile = File(sharedDir, "car-audio-bridge-log-$ts.txt")
+                    outFile.writeText(report, StandardCharsets.UTF_8)
+                    val uri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "${packageName}.fileprovider",
+                        outFile
+                    )
+                    uri to ts
+                }
+            }
+            result.onSuccess { (uri, ts) ->
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Car Audio Bridge Diagnostic Log ($ts)")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("Diagnostic Log", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(sendIntent, "Share Diagnostic Log"))
+            }.onFailure { e ->
+                Toast.makeText(
+                    this@MainActivity,
+                    "Unable to share log: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun saveDiagnosticReportToUri(uri: Uri) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val report = controller.buildDiagnosticReport()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(report.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Could not open destination file")
+                }
+            }
+            result.onSuccess {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Diagnostic log saved.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { e ->
+                Toast.makeText(
+                    this@MainActivity,
+                    "Failed saving log: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun copyDiagnosticReportToClipboard() {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val full = controller.buildDiagnosticReport()
+                    if (full.length <= MAX_CLIPBOARD_CHARS) {
+                        full
+                    } else {
+                        val head = full.take(40_000)
+                        val tail = full.takeLast(MAX_CLIPBOARD_CHARS - 40_200)
+                        "$head\n\n... [middle truncated for clipboard size; use Share or Save for full file] ...\n\n$tail"
+                    }
+                }
+            }
+            result.onSuccess { clipText ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Car Audio Bridge Diagnostic Log", clipText))
+                Toast.makeText(
+                    this@MainActivity,
+                    "Diagnostic report copied to clipboard.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { e ->
+                Toast.makeText(
+                    this@MainActivity,
+                    "Failed copying log: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun launchWatchedApp(app: WatchedApp) {
         val launch = app.packageNames.firstNotNullOfOrNull { pkg ->
             packageManager.getLaunchIntentForPackage(pkg)
         }
@@ -248,7 +416,8 @@ class MainActivity : AppCompatActivity() {
             st.config.scoTiming == ScoTiming.ON_AUDIO_PLAYBACK
 
         val prefBt = st.config.preferredBtIdentifier.ifBlank { "Automatic (Car Hands-Free)" }
-        findViewById<TextView>(R.id.txtPreferredBt).text = "Target Car Bluetooth: $prefBt"
+        findViewById<TextView>(R.id.txtPreferredBt).text =
+            "Target Car Bluetooth: ${DiagnosticFormat.redactMacAddress(prefBt)}"
         updatingControlsFromState = false
 
         updateSetupChecklist()
@@ -290,7 +459,7 @@ class MainActivity : AppCompatActivity() {
         val values = mutableListOf("")
         for (c in candidates) {
             val idVal = c.address.ifBlank { c.name }
-            val suffix = if (c.address.isNotBlank()) " (${c.address})" else ""
+            val suffix = if (c.address.isNotBlank()) " (${DiagnosticFormat.redactMacAddress(c.address)})" else ""
             labels.add("${c.name}$suffix")
             values.add(idVal)
         }
@@ -346,5 +515,10 @@ class MainActivity : AppCompatActivity() {
             "Open Settings -> Connected devices -> Connection preferences -> Android Auto",
             Toast.LENGTH_LONG
         ).show()
+    }
+
+    companion object {
+        private const val MAX_PREVIEW_LINES = 25
+        private const val MAX_CLIPBOARD_CHARS = 320_000
     }
 }

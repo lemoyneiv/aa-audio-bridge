@@ -561,4 +561,17 @@ class BridgePolicy {
             reason = reason
         )
     }
+
+    @Synchronized
+    fun debugStateSummary(nowMs: Long): String {
+        val recentReasserts = reassertionTimestamps.count { nowMs - it <= REASSERT_WINDOW_MS }
+        val settleRem = if (aaConnectedAtMs > 0L) maxOf(0L, (aaConnectedAtMs + config.aaConnectSettleMs) - nowMs) else 0L
+        val scoRem = maxOf(0L, scoHoldUntilMs - nowMs)
+        val exitRem = maxOf(0L, exitGraceUntilMs - nowMs)
+        return "aaConnected=$aaConnected(settleRem=${settleRem}ms), screenUnlocked=$screenInteractive, " +
+            "extAudioPlaying=$externalAudioPlaying, audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
+            "suppressedVisit=$suppressedForCurrentVisit, suppressedUntilPlay=$suppressedUntilPlayback, " +
+            "reassertsInWindow=$recentReasserts/$MAX_REASSERTIONS_IN_WINDOW, " +
+            "scoGraceRem=${scoRem}ms, exitGraceRem=${exitRem}ms"
+    }
 }
