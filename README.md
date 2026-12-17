@@ -5,22 +5,22 @@ A lightweight, 100% offline Android companion app built for **Pixel 8 + Wireless
 ## Why This Exists
 
 When connected to Wireless Android Auto on a Pixel phone:
-1. **Android Auto (`Gearhead`)** captures `USAGE_MEDIA` streams over Wi-Fi (`192.168.0.1`) and suppresses Bluetooth A2DP (`Media audio`), so Spotify / YouTube Music / Audible keeps playing through the car.
-2. **Marco Polo (`co.happybits.marcopolo`)** plays video messages on `USAGE_VOICE_COMMUNICATION` (`STRATEGY_PHONE`), and **Speechify (`com.cliffweitzman.speechify2`)** plays screen-reader TTS on `USAGE_ASSISTANCE_ACCESSIBILITY` (`STRATEGY_ACCESSIBILITY`) alongside its native Android Auto `USAGE_MEDIA` player. Non-AA voice/accessibility streams are not captured by Android Auto's Wi-Fi media mix, so without bridging they fall back to the Pixel's built-in speaker (`TYPE_BUILTIN_SPEAKER`) while Android Auto music keeps playing in the car.
+1. **Android Auto (`Gearhead`)** captures `USAGE_MEDIA` streams over its `CarVirtualDevice` / `TYPE_REMOTE_SUBMIX` Wi-Fi mix (`192.168.0.1`, fixed full-scale volume) and suppresses Bluetooth A2DP (`Media audio`), so Spotify / YouTube Music / Speechify AA play through the car speakers even when the phone speaker's `STREAM_MUSIC` volume is `0/25`.
+2. **Marco Polo (`co.happybits.marcopolo` `0.605.0+`)** plays video messages on `USAGE_MEDIA` (`CONTENT_TYPE_SPEECH`, with capture blocked via `ALLOW_CAPTURE_BY_NONE`), and **Speechify (`com.cliffweitzman.speechify2`)** plays screen-reader TTS on `USAGE_ASSISTANCE_ACCESSIBILITY` (`STRATEGY_ACCESSIBILITY`) alongside its native Android Auto `USAGE_MEDIA` player. Because Android Auto's Wi-Fi mix cannot capture Marco Polo's privacy-protected stream, Marco Polo falls back to the Pixel's built-in speaker (`TYPE_BUILTIN_SPEAKER`—or complete silence if phone `STREAM_MUSIC` is `0/25`) unless bridged to Car Bluetooth.
 
 ## How It Works
 
-1. **Unlocked-Screen & Projection-Scoped Detection (`notificationTimeout="0"` + Keyguard Check)**:
-   - Uses a privacy-minimal `AccessibilityService` (`canRetrieveWindowContent="false"`, `TYPE_WINDOW_STATE_CHANGED` with zero event coalescing) paired with `KeyguardManager` lockscreen state and Jetpack `CarConnection` (`content://androidx.car.app.connection`) so it **only activates while Android Auto is projecting and the phone is unlocked**—ignoring lockscreen notification wakes, wireless charger bumps, and stale pre-drive apps.
-   - Filters out non-Activity floating overlays (such as Speechify's optional floating Voice Keyboard dictation bubble) so typing in other apps never triggers car audio.
-2. **Preserves Android Auto's Active Media Card & Instant Auto-Resume**:
-   - Pauses Spotify / YouTube Music / Audible strictly via `AUDIOFOCUS_GAIN_TRANSIENT` without claiming `PlaybackStateCompat.STATE_PLAYING` on an Android Auto `MediaSession`, so Gearhead never evicts your music app from the car screen, never auto-resumes `Car Audio Bridge` on the next drive, and resumes music automatically on release.
-   - **Speechify** exposes its own native Android Auto `MediaSession` over `USAGE_MEDIA` (streamed directly over Android Auto Wi-Fi at 48 kHz), so the bridge stays completely passive unless a non-AA speech stream (`USAGE_ASSISTANCE_ACCESSIBILITY` / `USAGE_VOICE_COMMUNICATION`) plays.
-3. **Seamless Multi-Video Marco Polo Routing (`SMART_AUTO`)**:
-   - Stays passive while reading Marco Polo text chat, opens Car Bluetooth (`TYPE_BLUETOOTH_SCO` / `TYPE_BLE_HEADSET`) as soon as a video message plays, keeps HFP SCO warm for `10 s` between clips while Marco Polo stays on screen (avoiding Gen5W's `1.23 s` `MicomAudioService` call-mute when switching videos), coalesces per-clip speakerphone resets with a self-healing sliding window so back-to-back videos never fall back to the phone speaker, and auto-releases `10 s` after the last video ends (`2 s` when swiping Home or locking the screen).
+1. **Unlocked Phone-Display & Projection-Scoped Detection (`Display.DEFAULT_DISPLAY` + Keyguard Check)**:
+   - Uses a privacy-minimal `AccessibilityService` (`canRetrieveWindowContent="false"`, `TYPE_WINDOW_STATE_CHANGED` with `notificationTimeout="0"`) filtered strictly to `Display.DEFAULT_DISPLAY` alongside `KeyguardManager` and Jetpack `CarConnection` (`content://androidx.car.app.connection`) so Android Auto's virtual car display (`CarVirtualDeviceActivity` / car-screen Maps & Gearhead overlays), lockscreen wakes, and floating bubbles never clobber the phone's foreground app state.
+2. **Preserves Android Auto's Active Media Card & Native Speechify AA Playback**:
+   - Keeps its `MediaSession` passive (`STATE_NONE`) so Gearhead never evicts Spotify / YouTube Music / Speechify from the car screen.
+   - **Speechify** exposes its own native Android Auto `USAGE_MEDIA` player (`CONTENT_TYPE_SPEECH`, streamed over AA Wi-Fi at 48 kHz), so `Car Audio Bridge` stays completely passive for Speechify's `USAGE_MEDIA` streams and only bridges non-AA accessibility/voice streams.
+3. **Seamless Multi-Video & Recording Marco Polo Routing (`SMART_AUTO`)**:
+   - Stays passive while reading Marco Polo text chat (even if Spotify or Speechify AA is playing in the background), then detects Marco Polo's `USAGE_MEDIA` (`CONTENT_TYPE_SPEECH` / `CONTENT_TYPE_MOVIE`) playback and `CAMCORDER` / `MIC` video recording, engaging `MODE_IN_COMMUNICATION` + `setCommunicationDevice(carBtDevice)` so AOSP `Engine::remapStrategyFromContext` routes Marco Polo over Car Bluetooth HFP (`TYPE_BLUETOOTH_SCO` / `TYPE_BLE_HEADSET`).
+   - Automatically ensures `STREAM_MUSIC` on `DEVICE_OUT_BLUETOOTH_SCO` is audible (`~80%`) once Bluetooth HFP audio connects (without altering the phone speaker's `0/25` volume), avoids stealing `AudioFocus` from Marco Polo's active player mid-clip, keeps HFP SCO warm for `10 s` between clips, and auto-releases `10 s` after the last clip (`2 s` on Home or screen lock).
    - Compatible out-of-the-box with `gen5w-suite`'s `ParkSession` and `FocusGuard` (`3.0 s` startup settle).
 4. **Long-Form Background & Screen-Off Continuity**:
-   - Keeps Car Bluetooth routing alive if the Pixel screen locks mid-Polo or mid-TTS stream, **and** if you swipe Home or switch to another app while non-AA speech continues playing in the background (bridging inter-paragraph synthesis gaps), yielding immediately if you press Play on any Android Auto media app.
+   - Keeps Car Bluetooth routing alive if the Pixel screen locks mid-Polo or mid-TTS stream, **and** if you swipe Home or switch to another app while Marco Polo or non-AA speech continues playing in the background, yielding immediately if you press Play on any Android Auto media app.
 
 ## Zero Network / Minimal Permissions
 
@@ -30,7 +30,7 @@ When connected to Wireless Android Auto on a Pixel phone:
 
 ## One-Time Pixel 8 Setup (~60 Seconds)
 
-1. **Install the APK** (`car-audio-bridge-v1.4.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
+1. **Install the APK** (`car-audio-bridge-v1.5.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
 2. Open **Car Audio Bridge** and follow the setup card:
    - **Step 1 — Grant Permissions**: Tap **Grant Permissions** to allow **Nearby devices** (`BLUETOOTH_CONNECT`) and **Notifications**.
    - **Step 2 — Enable Auto-Detect (Accessibility)**:

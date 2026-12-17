@@ -410,4 +410,90 @@ class BridgePolicyTest {
         assertTrue(playing.shouldHoldBridge)
         assertTrue(playing.shouldEngageBtCommRoute)
     }
+
+    @Test
+    fun `bridges Marco Polo 0_605_0 USAGE_MEDIA CONTENT_SPEECH playback and CAMCORDER recording while keeping Speechify AA passive`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+
+        // Spotify / Chrome playing USAGE_MEDIA + CONTENT_UNKNOWN before Marco Polo opens -> stays idle
+        val spotifyStream = ActivePlaybackStream(
+            usage = ActivePlaybackStream.USAGE_MEDIA,
+            contentType = ActivePlaybackStream.CONTENT_TYPE_UNKNOWN
+        )
+        val idleWithSpotify = policy.onAudioActivityChanged(listOf(spotifyStream), emptyList(), 4_500L)
+        assertFalse(idleWithSpotify.shouldHoldBridge)
+
+        // User opens Marco Polo while Spotify is still playing -> stays passive until a Polo plays!
+        val mpOpened = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        assertFalse(mpOpened.shouldHoldBridge)
+        assertFalse(policy.onAudioActivityChanged(listOf(spotifyStream), emptyList(), 5_100L).shouldHoldBridge)
+
+        // User taps a Marco Polo video message ({USAGE_MEDIA, CONTENT_TYPE_SPEECH}) -> immediately bridges!
+        val mpStream = ActivePlaybackStream(
+            usage = ActivePlaybackStream.USAGE_MEDIA,
+            contentType = ActivePlaybackStream.CONTENT_TYPE_SPEECH
+        )
+        val mpPlaying = policy.onAudioActivityChanged(listOf(mpStream), emptyList(), 6_000L)
+        assertTrue(mpPlaying.shouldHoldBridge)
+        assertTrue(mpPlaying.shouldEngageBtCommRoute)
+        assertTrue(policy.isWatchedAppMediaStreamActive())
+        assertFalse(policy.hasConcurrentOtherMediaPlayback())
+        assertEquals(WatchedApp.MARCO_POLO, mpPlaying.activeApp)
+
+        // User transitions straight into recording a Marco Polo reply (CAMCORDER) for 25s ->
+        // keeps Car Bluetooth route & AA music hold alive past the 10s inter-clip timeout!
+        val camcorder = ActiveRecordingStream(audioSource = ActiveRecordingStream.SOURCE_CAMCORDER)
+        val recordingStart = policy.onAudioActivityChanged(emptyList(), listOf(camcorder), 12_000L)
+        assertTrue(recordingStart.shouldHoldBridge)
+        assertTrue(recordingStart.shouldEngageBtCommRoute)
+        assertFalse(policy.isWatchedAppMediaStreamActive())
+
+        val stillRecordingAt25s = policy.evaluate(35_000L)
+        assertTrue(stillRecordingAt25s.shouldHoldBridge)
+        assertTrue(stillRecordingAt25s.shouldEngageBtCommRoute)
+
+        // Recording stops and user swipes Home -> releases cleanly after 2s exitGraceMs
+        policy.onAudioActivityChanged(emptyList(), emptyList(), 36_000L)
+        policy.onForegroundPackageChanged("com.google.android.apps.nexuslauncher", 36_500L)
+        val afterHome = policy.evaluate(38_600L)
+        assertFalse(afterHome.shouldHoldBridge)
+
+        // User opens Speechify and plays Speechify AA ({USAGE_MEDIA, CONTENT_TYPE_SPEECH}) ->
+        // MUST stay completely passive so Speechify streams natively over Android Auto Wi-Fi!
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_SPEECHIFY, 40_000L)
+        val speechifyNative = policy.onAudioActivityChanged(listOf(mpStream), emptyList(), 41_000L)
+        assertFalse(speechifyNative.shouldHoldBridge)
+        assertFalse(speechifyNative.shouldEngageBtCommRoute)
+        assertEquals("Speechify playing natively via Android Auto", speechifyNative.reason)
+    }
+
+    @Test
+    fun `opening Marco Polo while Speechify AA CONTENT_SPEECH is already playing does not hijack until Marco Polo starts its clip`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+
+        val speechifyStream = ActivePlaybackStream(
+            usage = ActivePlaybackStream.USAGE_MEDIA,
+            contentType = ActivePlaybackStream.CONTENT_TYPE_SPEECH
+        )
+        // Speechify AA is already playing in background before Marco Polo opens
+        policy.onAudioActivityChanged(listOf(speechifyStream), emptyList(), 4_500L)
+
+        // User opens Marco Polo just to read text chat -> baseline=1 protects Speechify AA!
+        val mpOpen = policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        assertFalse(mpOpen.shouldHoldBridge)
+        val readingChat = policy.onAudioActivityChanged(listOf(speechifyStream), emptyList(), 5_500L)
+        assertFalse(readingChat.shouldHoldBridge)
+
+        // User taps a Marco Polo clip -> brief overlap (2 streams) or stop-then-start (0 -> 1) engages bridge!
+        val overlap = policy.onAudioActivityChanged(listOf(speechifyStream, speechifyStream), emptyList(), 7_000L)
+        assertTrue(overlap.shouldHoldBridge)
+        assertTrue(overlap.shouldEngageBtCommRoute)
+
+        // Speechify pauses 40ms later leaving only Marco Polo's 1 stream -> bridge stays engaged!
+        val soloPolo = policy.onAudioActivityChanged(listOf(speechifyStream), emptyList(), 7_040L)
+        assertTrue(soloPolo.shouldHoldBridge)
+        assertTrue(soloPolo.shouldEngageBtCommRoute)
+    }
 }

@@ -23,6 +23,8 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.lemoyneiv.marcopolobridge.core.ActivePlaybackStream
+import com.lemoyneiv.marcopolobridge.core.ActiveRecordingStream
 import com.lemoyneiv.marcopolobridge.core.BridgeConfig
 import com.lemoyneiv.marcopolobridge.core.BridgePolicy
 import com.lemoyneiv.marcopolobridge.core.BridgePreferences
@@ -66,7 +68,15 @@ class AudioBridgeController private constructor(context: Context) {
     private val silentPlayer = SilentTrackPlayer(
         callbackHandler = mainHandler,
         describeDevice = diagnostics::describeAudioDevice,
-        onDiagnosticEvent = { msg -> diagnostics.log("SILENT_TRACK", msg) }
+        onDiagnosticEvent = { msg -> diagnostics.log("SILENT_TRACK", msg) },
+        onVoiceRouteChanged = { routed ->
+            mainHandler.post {
+                if (routed != null && isBtCommDeviceType(routed.type) && commRouteEngaged) {
+                    btScoAudioConnected = true
+                    ensureAudibleBtCommVolume("voicePrimerRoutedToBt")
+                }
+            }
+        }
     )
 
     val projectionMonitor = CarProjectionMonitor(appContext) { connected ->
@@ -78,6 +88,7 @@ class AudioBridgeController private constructor(context: Context) {
     private var activeFocusRequest: AudioFocusRequest? = null
     private var focusYieldedToApp: WatchedApp? = null
     private var commRouteEngaged: Boolean = false
+    private var btScoAudioConnected: Boolean = false
     private var accessibilityServiceBound: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -91,18 +102,40 @@ class AudioBridgeController private constructor(context: Context) {
     private val graceReconcileRunnable = Runnable { reconcile() }
     private val debouncedSpeakerRecoveryRunnable = Runnable { recoverFromSpeakerOverride() }
     private val followUpEarlyRunnable = Runnable { verifyAndReassertBtRoute("followUp180ms") }
-    private val followUpLateRunnable = Runnable { verifyAndReassertBtRoute("followUp550ms") }
+    private val followUpLateRunnable = Runnable {
+        verifyAndReassertBtRoute("followUp550ms")
+        if (isBtCommAudioLive()) {
+            ensureAudibleBtCommVolume("followUp550ms")
+        }
+    }
     private val postRouteDiagnosticRunnable = Runnable {
+        if (isBtCommAudioLive()) {
+            ensureAudibleBtCommVolume("postRoute850ms")
+        }
         diagnostics.log(
             "ROUTE_VERIFY",
             "+850ms post-route check: ${diagnostics.compactLiveAudioSummary(silentPlayer.describeTracks())}"
         )
     }
+    private val competingMediaFocusRunnable = Runnable {
+        val snap = policy.evaluate(now())
+        if (snap.shouldHoldBridge &&
+            focusYieldedToApp == null &&
+            policy.isWatchedAppMediaStreamActive() &&
+            policy.hasConcurrentOtherMediaPlayback()
+        ) {
+            diagnostics.log(
+                "FOCUS",
+                "Competing background USAGE_MEDIA still playing 280ms into Marco Polo clip -> requesting transient media focus to pause background music"
+            )
+            requestMediaFocusIfNeeded(preferences.config.value, "pauseCompetingMedia")
+        }
+    }
     private val focusLossVerifyRunnable = Runnable {
-        // If permanent AUDIOFOCUS_LOSS occurred and no non-AA voice/accessibility stream is
-        // actively playing 300ms later, an Android Auto media app (e.g. Spotify) claimed focus.
+        // If permanent AUDIOFOCUS_LOSS occurred and no watched voice/speech/recording stream is
+        // actively running 450ms later, an Android Auto media app (e.g. Spotify) claimed focus.
         val stillPlaying = policy.isExternalAudioPlaying()
-        diagnostics.log("FOCUS", "+300ms focusLossVerify: externalAudioPlaying=$stillPlaying")
+        diagnostics.log("FOCUS", "+450ms focusLossVerify: externalAudioPlaying=$stillPlaying")
         if (!stillPlaying) {
             focusYieldedToApp = null
             policy.onMediaAudioFocusLost(now())
@@ -119,21 +152,23 @@ class AudioBridgeController private constructor(context: Context) {
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
             abandonMediaFocus("AUDIOFOCUS_LOSS")
             val snap = policy.evaluate(now())
-            if (!snap.manualHold && snap.foregroundApp != null && policy.isExternalAudioPlaying()) {
-                // Watched app is actively playing a non-AA voice stream and claimed focus itself ->
-                // keep Car Bluetooth routing open, and verify in 300ms that voice playback is still live
-                // (so tapping Play on Spotify on Android Auto still yields HFP SCO cleanly!).
-                focusYieldedToApp = snap.foregroundApp
-                Log.i(TAG, "${snap.foregroundApp.displayName} claimed media focus during active voice bridge")
+            val fg = snap.foregroundApp
+            if (!snap.manualHold && fg != null && (!fg.usesNativeAaMedia || policy.isExternalAudioPlaying())) {
+                // Either Marco Polo just requested AUDIOFOCUS_GAIN ~50ms before starting its next
+                // video clip, or a watched app claimed focus mid-stream -> keep Car Bluetooth warm
+                // and verify in 450ms whether watched playback/recording is active (so pressing
+                // Play on Spotify on Android Auto still yields HFP SCO cleanly after 450ms!).
+                focusYieldedToApp = fg
+                Log.i(TAG, "${fg.displayName} or external player claimed media focus; verifying in 450ms")
                 diagnostics.log(
                     "FOCUS",
-                    "${snap.foregroundApp.displayName} claimed media focus while voice stream active -> keeping BT route and verifying in 300ms"
+                    "Focus claimed while ${fg.displayName} in foreground -> keeping BT route warm and verifying active stream in 450ms"
                 )
                 mainHandler.removeCallbacks(focusLossVerifyRunnable)
-                mainHandler.postDelayed(focusLossVerifyRunnable, 300L)
+                mainHandler.postDelayed(focusLossVerifyRunnable, 450L)
             } else {
                 // Driver started an Android Auto media app (e.g. tapped Play on Spotify or Speechify AA) ->
-                // always yield cleanly, including Manual Hold or inter-clip grace!
+                // always yield cleanly, including Manual Hold or background grace!
                 diagnostics.log("FOCUS", "Yielding bridge hold to external media focus owner")
                 mainHandler.removeCallbacks(focusLossVerifyRunnable)
                 focusYieldedToApp = null
@@ -155,11 +190,12 @@ class AudioBridgeController private constructor(context: Context) {
                     "Changed -> [${diagnostics.describeAudioDevice(device)}], target=[${target?.first?.name ?: "none"}(id=${target?.first?.id})], schedule80msRecovery=$mismatch | ${policy.debugStateSummary(t)}"
                 )
                 if (mismatch) {
-                    // Coalesce back-to-back speakerphone resets (Marco Polo fires 2-3 during video
-                    // switches within ~50ms) into a single clean HFP route assertion so the car's
-                    // 1.23s MicomAudioService call-mute is never retriggered mid-clip.
+                    // Coalesce back-to-back speakerphone resets into a single clean HFP route
+                    // assertion so the car's 1.23s MicomAudioService call-mute is never retriggered.
                     mainHandler.removeCallbacks(debouncedSpeakerRecoveryRunnable)
                     mainHandler.postDelayed(debouncedSpeakerRecoveryRunnable, 80L)
+                } else if (device != null && isBtCommDeviceType(device.type) && isBtCommAudioLive()) {
+                    ensureAudibleBtCommVolume("commDeviceConfirmedBt")
                 }
                 publishStatus()
             }
@@ -175,25 +211,19 @@ class AudioBridgeController private constructor(context: Context) {
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
-            val externalActive = hasExternalRelevantPlayback(configs)
-            val decoded = configs.joinToString(", ") { diagnostics.describePlaybackConfig(it) }
-            val sig = "$externalActive|$decoded"
-            if (sig != lastLoggedPlaybackSig) {
-                lastLoggedPlaybackSig = sig
-                diagnostics.log(
-                    "PLAYBACK",
-                    "count=${configs.size}, externalRelevant=$externalActive, streams=[$decoded]"
-                )
-            }
-
             val prevSnap = policy.evaluate(now())
-            val nextSnap = policy.onExternalAudioActiveChanged(externalActive, now())
+            val nextSnap = syncAudioActivityWithPolicy(
+                playbackConfigs = configs,
+                recordingConfigs = null,
+                logPlayback = true,
+                logRecording = false
+            )
             reconcile()
 
             // Whenever Marco Polo starts or switches to a new video clip (even if the previous
             // clip was still active), re-assert MODE_IN_COMMUNICATION so our SetModeDeathHandler
             // stays at index 0 above Marco Polo's, and verify again after first-frame render.
-            if (externalActive && nextSnap.shouldEngageBtCommRoute) {
+            if (policy.isExternalAudioPlaying() && nextSnap.shouldEngageBtCommRoute) {
                 val target = resolveTargetBtDevice()
                 if (target != null) {
                     applyBtCommunicationRoute(target.second, forceSet = false, source = "playbackActiveRefresh")
@@ -209,11 +239,13 @@ class AudioBridgeController private constructor(context: Context) {
 
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
-            val decoded = configs.joinToString(", ") { diagnostics.describeRecordingConfig(it) }
-            if (decoded != lastLoggedRecordingSig) {
-                lastLoggedRecordingSig = decoded
-                diagnostics.log("RECORDING", "count=${configs.size}, active=[$decoded]")
-            }
+            syncAudioActivityWithPolicy(
+                playbackConfigs = null,
+                recordingConfigs = configs,
+                logPlayback = false,
+                logRecording = true
+            )
+            reconcile()
         }
     }
 
@@ -242,6 +274,16 @@ class AudioBridgeController private constructor(context: Context) {
                         "BT_SCO",
                         "ACTION_SCO_AUDIO_STATE_UPDATED: ${DiagnosticFormat.scoAudioStateName(prev)} -> ${DiagnosticFormat.scoAudioStateName(state)}"
                     )
+                    if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                        btScoAudioConnected = true
+                        if (commRouteEngaged) {
+                            ensureAudibleBtCommVolume("scoStateConnected")
+                        }
+                    } else if (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED ||
+                        state == AudioManager.SCO_AUDIO_STATE_ERROR
+                    ) {
+                        btScoAudioConnected = false
+                    }
                 }
                 BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothHeadset.EXTRA_STATE, -99)
@@ -255,6 +297,14 @@ class AudioBridgeController private constructor(context: Context) {
                         "BT_SCO",
                         "HFP_AUDIO_STATE_CHANGED: ${DiagnosticFormat.btHeadsetAudioStateName(prev)} -> ${DiagnosticFormat.btHeadsetAudioStateName(state)} dev=${diagnostics.describeBluetoothDevice(dev)}"
                     )
+                    if (state == BluetoothHeadset.STATE_AUDIO_CONNECTED) {
+                        btScoAudioConnected = true
+                        if (commRouteEngaged) {
+                            ensureAudibleBtCommVolume("hfpAudioConnected")
+                        }
+                    } else if (state == BluetoothHeadset.STATE_AUDIO_DISCONNECTED) {
+                        btScoAudioConnected = false
+                    }
                 }
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothHeadset.EXTRA_STATE, -99)
@@ -283,6 +333,12 @@ class AudioBridgeController private constructor(context: Context) {
         val initScreenUnlocked = readAndLogScreenUnlocked("init")
         policy.onScreenInteractiveChanged(initScreenUnlocked, now())
         policy.onAudioModeChanged(audioManager.mode, now())
+        syncAudioActivityWithPolicy(
+            playbackConfigs = null,
+            recordingConfigs = null,
+            logPlayback = false,
+            logRecording = false
+        )
 
         diagnostics.log(
             "INIT",
@@ -331,11 +387,60 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
-    private fun isScreenInteractiveAndUnlocked(): Boolean {
-        val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
-        if (!interactive) return false
-        val locked = runCatching { keyguardManager.isKeyguardLocked }.getOrDefault(false)
-        return !locked
+    private fun syncAudioActivityWithPolicy(
+        playbackConfigs: List<AudioPlaybackConfiguration>?,
+        recordingConfigs: List<AudioRecordingConfiguration>?,
+        logPlayback: Boolean,
+        logRecording: Boolean
+    ): PolicySnapshot {
+        val rawPlaybacks = playbackConfigs
+            ?: runCatching { audioManager.activePlaybackConfigurations }.getOrElse { emptyList() }
+        val rawRecordings = recordingConfigs
+            ?: runCatching { audioManager.activeRecordingConfigurations }.getOrElse { emptyList() }
+
+        val playbackModels = rawPlaybacks.map { cfg ->
+            val attrs = cfg.audioAttributes
+            ActivePlaybackStream(
+                usage = attrs.usage,
+                contentType = attrs.contentType,
+                isOwnSilentTrack = SilentTrackPlayer.isOwnSilentTrack(attrs)
+            )
+        }
+        val recordingModels = rawRecordings.map { rec ->
+            ActiveRecordingStream(
+                audioSource = runCatching { rec.clientAudioSource }.getOrDefault(-1),
+                isSilenced = runCatching { rec.isClientSilenced }.getOrDefault(false)
+            )
+        }
+
+        val snap = policy.onAudioActivityChanged(playbackModels, recordingModels, now())
+        val externalActive = policy.isExternalAudioPlaying()
+
+        if (logPlayback) {
+            val decoded = rawPlaybacks.joinToString(", ") { diagnostics.describePlaybackConfig(it) }
+            val sig = "$externalActive|$decoded"
+            if (sig != lastLoggedPlaybackSig) {
+                lastLoggedPlaybackSig = sig
+                diagnostics.log(
+                    "PLAYBACK",
+                    "count=${rawPlaybacks.size}, externalRelevant=$externalActive, mpMedia=${policy.isWatchedAppMediaStreamActive()}, streams=[$decoded]"
+                )
+            }
+        }
+
+        if (logRecording) {
+            val decoded = rawRecordings.joinToString(", ") { diagnostics.describeRecordingConfig(it) }
+            val sig = "$externalActive|$decoded"
+            if (sig != lastLoggedRecordingSig) {
+                lastLoggedRecordingSig = sig
+                diagnostics.log(
+                    "RECORDING",
+                    "count=${rawRecordings.size}, externalRelevant=$externalActive, active=[$decoded]"
+                )
+            }
+        }
+
+        return snap
     }
 
     private fun readAndLogScreenUnlocked(source: String): Boolean {
@@ -368,6 +473,12 @@ class AudioBridgeController private constructor(context: Context) {
         mainHandler.post {
             policy.onScreenInteractiveChanged(readAndLogScreenUnlocked("fgWindow"), now())
             policy.onForegroundPackageChanged(packageName, now())
+            syncAudioActivityWithPolicy(
+                playbackConfigs = null,
+                recordingConfigs = null,
+                logPlayback = false,
+                logRecording = false
+            )
             reconcile()
         }
     }
@@ -403,6 +514,12 @@ class AudioBridgeController private constructor(context: Context) {
             diagnostics.ensureBtProfileProxies()
             policy.onScreenInteractiveChanged(readAndLogScreenUnlocked("refresh"), now())
             policy.onAudioModeChanged(audioManager.mode, now())
+            syncAudioActivityWithPolicy(
+                playbackConfigs = null,
+                recordingConfigs = null,
+                logPlayback = false,
+                logRecording = false
+            )
             reconcile()
         }
     }
@@ -464,11 +581,20 @@ class AudioBridgeController private constructor(context: Context) {
             }
             acquireWakeLockIfNeeded()
             if (focusYieldedToApp == null) {
-                requestMediaFocusIfNeeded(cfg)
+                if (!policy.isWatchedAppMediaStreamActive()) {
+                    mainHandler.removeCallbacks(competingMediaFocusRunnable)
+                    requestMediaFocusIfNeeded(cfg, "reconcileHold")
+                } else if (policy.hasConcurrentOtherMediaPlayback()) {
+                    mainHandler.removeCallbacks(competingMediaFocusRunnable)
+                    mainHandler.postDelayed(competingMediaFocusRunnable, 280L)
+                } else {
+                    mainHandler.removeCallbacks(competingMediaFocusRunnable)
+                }
             }
         } else {
             focusYieldedToApp = null
             cancelPendingRouteChecks()
+            mainHandler.removeCallbacks(competingMediaFocusRunnable)
             mainHandler.removeCallbacks(focusLossVerifyRunnable)
             releaseBtCommunicationRoute("bridgeInactive")
             silentPlayer.stopAll()
@@ -486,12 +612,12 @@ class AudioBridgeController private constructor(context: Context) {
                 if (target == null) {
                     logNullTargetIfNeeded("reconcile")
                 }
+                commRouteEngaged = true
                 applyBtCommunicationRoute(
                     target?.second,
                     forceSet = !wasEngaged,
                     source = if (wasEngaged) "reconcileMaintain" else "reconcileEngage"
                 )
-                commRouteEngaged = true
                 if (!wasEngaged) {
                     mainHandler.removeCallbacks(postRouteDiagnosticRunnable)
                     mainHandler.postDelayed(postRouteDiagnosticRunnable, 850L)
@@ -604,6 +730,9 @@ class AudioBridgeController private constructor(context: Context) {
                         "ROUTE",
                         "applyBtRoute($source, force=$forceSet): setCommunicationDevice(target=[${diagnostics.describeAudioDevice(targetDevice)}], prev=[${diagnostics.describeAudioDevice(currentComm)}]) -> ok=$ok, afterComm=[${diagnostics.describeAudioDevice(afterComm)}], mode=${DiagnosticFormat.audioModeName(currentMode)}->${DiagnosticFormat.audioModeName(afterMode)}, btScoOn=${audioManager.isBluetoothScoOn}, speakerOn=${audioManager.isSpeakerphoneOn}, hfp=${diagnostics.describeHfpAudioLinks()}"
                     )
+                    if (isBtCommAudioLive()) {
+                        ensureAudibleBtCommVolume("applyBtRoute")
+                    }
                     mainHandler.removeCallbacks(postRouteDiagnosticRunnable)
                     mainHandler.postDelayed(postRouteDiagnosticRunnable, 850L)
                 } else if (modeChanged) {
@@ -612,6 +741,9 @@ class AudioBridgeController private constructor(context: Context) {
                         "ROUTE",
                         "applyBtRoute($source): setMode ${DiagnosticFormat.audioModeName(currentMode)} -> ${DiagnosticFormat.audioModeName(afterMode)} (commDevice already [${diagnostics.describeAudioDevice(currentComm)}], hfp=${diagnostics.describeHfpAudioLinks()})"
                     )
+                    if (isBtCommAudioLive()) {
+                        ensureAudibleBtCommVolume("applyBtRouteModeRefresh")
+                    }
                 }
             } else if (modeChanged) {
                 diagnostics.log(
@@ -622,6 +754,82 @@ class AudioBridgeController private constructor(context: Context) {
         }.onFailure { e ->
             Log.w(TAG, "Failed applying BT communication route", e)
             diagnostics.log("ROUTE", "applyBtRoute($source) EXCEPTION: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isBtCommAudioLive(): Boolean {
+        if (!commRouteEngaged) return false
+        if (btScoAudioConnected) return true
+        if (runCatching { audioManager.isBluetoothScoOn }.getOrDefault(false)) return true
+        if (silentPlayer.isVoicePrimerRoutedToBt()) return true
+        val commType = runCatching { audioManager.communicationDevice?.type }.getOrNull()
+        return commType == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            commType == AudioDeviceInfo.TYPE_BLE_SPEAKER
+    }
+
+    private fun isBtCommDeviceType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+
+    /**
+     * Marco Polo `0.605.0+` plays video messages on `USAGE_MEDIA` (`STREAM_MUSIC`).
+     * Even when AOSP `Engine::remapStrategyFromContext` routes `STRATEGY_MEDIA` over
+     * `TYPE_BLUETOOTH_SCO` during `MODE_IN_COMMUNICATION`, `AudioFlinger` still scales the
+     * track by `STREAM_MUSIC`'s volume index for `DEVICE_OUT_BLUETOOTH_SCO` (while hardware
+     * volume buttons in `MODE_IN_COMMUNICATION` adjust `STREAM_VOICE_CALL` instead).
+     *
+     * Calling this once BT SCO/BLE audio is live raises `DEVICE_OUT_BLUETOOTH_SCO`'s
+     * `STREAM_MUSIC` gain if it was muted or near zero (`0/25`), without altering the
+     * phone speaker's separate `DEVICE_OUT_SPEAKER` media volume.
+     */
+    private fun ensureAudibleBtCommVolume(source: String) {
+        if (!commRouteEngaged) return
+        runCatching {
+            val musicMuted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+            if (musicMuted) {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_UNMUTE,
+                    0
+                )
+            }
+            val curMusic = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val minAudibleMusic = maxOf(1, (maxMusic * 50) / 100)
+            if (maxMusic > 0 && (curMusic < minAudibleMusic || musicMuted)) {
+                val targetMusic = maxOf(minAudibleMusic, (maxMusic * 80) / 100)
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
+                val afterMusic = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                diagnostics.log(
+                    "VOLUME",
+                    "Boosted STREAM_MUSIC on BT comm route ($source): $curMusic/$maxMusic (muted=$musicMuted) -> $afterMusic/$maxMusic"
+                )
+            }
+
+            val callMuted = audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+            if (callMuted) {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.ADJUST_UNMUTE,
+                    0
+                )
+            }
+            val curCall = audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val maxCall = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val minAudibleCall = maxOf(1, (maxCall * 40) / 100)
+            if (maxCall > 0 && (curCall < minAudibleCall || callMuted)) {
+                val targetCall = maxOf(minAudibleCall, (maxCall * 80) / 100)
+                audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetCall, 0)
+                val afterCall = audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                diagnostics.log(
+                    "VOLUME",
+                    "Boosted STREAM_VOICE_CALL on BT comm route ($source): $curCall/$maxCall (muted=$callMuted) -> $afterCall/$maxCall"
+                )
+            }
+        }.onFailure { e ->
+            diagnostics.log("VOLUME", "Unable to adjust BT comm stream volume ($source): ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -639,6 +847,7 @@ class AudioBridgeController private constructor(context: Context) {
 
     private fun releaseBtCommunicationRoute(source: String) {
         silentPlayer.setVoicePrimerActive(false)
+        btScoAudioConnected = false
         if (!commRouteEngaged) return
         commRouteEngaged = false
         mainHandler.removeCallbacks(postRouteDiagnosticRunnable)
@@ -659,9 +868,9 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
-    private fun requestMediaFocusIfNeeded(cfg: BridgeConfig) {
+    private fun requestMediaFocusIfNeeded(cfg: BridgeConfig, source: String) {
         if (activeFocusRequest != null) return
-        requestMediaFocus(cfg, "reconcileHold")
+        requestMediaFocus(cfg, source)
     }
 
     private fun requestMediaFocus(cfg: BridgeConfig, source: String) {
@@ -702,28 +911,6 @@ class AudioBridgeController private constructor(context: Context) {
             val res = audioManager.abandonAudioFocusRequest(req)
             diagnostics.log("FOCUS", "abandonAudioFocusRequest($source) -> ${DiagnosticFormat.audioFocusResultName(res)}")
         }
-    }
-
-    /**
-     * Detects active audio streams that Wireless Android Auto does NOT capture over Wi-Fi:
-     * `USAGE_VOICE_COMMUNICATION` (`STRATEGY_PHONE`, Marco Polo) and
-     * `USAGE_ASSISTANCE_ACCESSIBILITY` (`STRATEGY_ACCESSIBILITY`, screen/accessibility TTS).
-     *
-     * `USAGE_MEDIA` (Speechify's Android Auto player, Spotify, etc.) and `USAGE_ASSISTANT`
-     * (Google Assistant) are already routed natively over Android Auto Wi-Fi, and opening
-     * Bluetooth HFP SCO (`call = 1`) would mute and pause them on the car head unit.
-     */
-    private fun hasExternalRelevantPlayback(configs: List<AudioPlaybackConfiguration>): Boolean {
-        for (cfg in configs) {
-            val attrs = cfg.audioAttributes
-            if (SilentTrackPlayer.isOwnSilentTrack(attrs)) continue
-            when (attrs.usage) {
-                AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING,
-                AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY -> return true
-            }
-        }
-        return false
     }
 
     private fun resolveTargetBtDevice(): Pair<CommDeviceCandidate, AudioDeviceInfo>? {

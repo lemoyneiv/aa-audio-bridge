@@ -58,6 +58,11 @@ class BridgePolicy {
     /** True strictly when the phone screen is interactive AND unlocked (not on Keyguard). */
     private var screenInteractive: Boolean = true
     private var externalAudioPlaying: Boolean = false
+    private var watchedAppMediaStreamActive: Boolean = false
+    private var concurrentOtherMediaActive: Boolean = false
+    private var lastKnownPlaybacks: List<ActivePlaybackStream> = emptyList()
+    private var lastKnownRecordings: List<ActiveRecordingStream> = emptyList()
+    private var baselineMarcoPoloMediaCount: Int = 0
     private var audioMode: Int = AUDIO_MODE_NORMAL
     private var exitGraceUntilMs: Long = 0L
     private var scoHoldUntilMs: Long = 0L
@@ -95,6 +100,7 @@ class BridgePolicy {
                 graceApp = null
                 exitGraceUntilMs = 0L
                 scoHoldUntilMs = 0L
+                baselineMarcoPoloMediaCount = 0
             }
         } else if (!connected) {
             aaConnectedAtMs = 0L
@@ -143,6 +149,7 @@ class BridgePolicy {
                 // Phone locked while watched app was sitting idle -> clear stale foreground state
                 foregroundApp = null
                 foregroundEnteredAtMs = 0L
+                baselineMarcoPoloMediaCount = 0
             }
         } else if (interactive && !prevInteractive && fg != null) {
             foregroundEnteredAtMs = nowMs
@@ -158,6 +165,15 @@ class BridgePolicy {
         val matchedApp = WatchedApp.fromPackage(packageName)
         if (matchedApp != null) {
             if (foregroundApp != matchedApp) {
+                val alreadyBridgingMatched =
+                    backgroundLatchedApp == matchedApp ||
+                        (graceApp == matchedApp && nowMs < exitGraceUntilMs)
+                if (!matchedApp.usesNativeAaMedia && !alreadyBridgingMatched) {
+                    // Snapshot any pre-existing USAGE_MEDIA speech stream (e.g. Speechify AA or
+                    // an audiobook already playing on Android Auto) so merely opening Marco Polo
+                    // to read text chat never hijacks pre-existing AA speech playback.
+                    baselineMarcoPoloMediaCount = countMarcoPoloEligibleMediaStreams(lastKnownPlaybacks)
+                }
                 foregroundApp = matchedApp
                 foregroundEnteredAtMs = nowMs
                 backgroundLatchedApp = null
@@ -200,22 +216,114 @@ class BridgePolicy {
                         graceApp = null
                         exitGraceUntilMs = 0L
                         scoHoldUntilMs = 0L
+                        baselineMarcoPoloMediaCount = 0
                     }
                 } else {
                     backgroundLatchedApp = null
                     graceApp = null
                     exitGraceUntilMs = 0L
                     scoHoldUntilMs = 0L
+                    baselineMarcoPoloMediaCount = 0
                 }
             }
         }
         return evaluate(nowMs)
     }
 
+    /**
+     * Classifies active `AudioPlaybackConfiguration` and `AudioRecordingConfiguration` streams:
+     * 1. `USAGE_VOICE_COMMUNICATION`, `USAGE_VOICE_COMMUNICATION_SIGNALLING`, and
+     *    `USAGE_ASSISTANCE_ACCESSIBILITY` are never captured by Wireless Android Auto's Wi-Fi mix.
+     * 2. Marco Polo (`0.605.0+`, `usesNativeAaMedia == false`) plays video messages on
+     *    `USAGE_MEDIA` + `CONTENT_TYPE_SPEECH` (with `ALLOW_CAPTURE_BY_NONE`, which causes
+     *    Android Auto's `TYPE_REMOTE_SUBMIX` to skip it and drop it onto `TYPE_BUILTIN_SPEAKER`,
+     *    while AOSP `PlaybackActivityMonitor` anonymizes `mCapturePolicy` to `ALLOW_ALL(1)`).
+     *    When `MODE_IN_COMMUNICATION` + `setCommunicationDevice(carBtSco)` is engaged, AOSP
+     *    `Engine::remapStrategyFromContext` remaps `STRATEGY_MEDIA` -> `STRATEGY_PHONE`, routing
+     *    Marco Polo's `USAGE_MEDIA` stream through Car Bluetooth HFP (`TYPE_BLUETOOTH_SCO`).
+     * 3. Active Marco Polo video recording (`CAMCORDER` / `MIC` / `VOICE_COMMUNICATION`) holds
+     *    the bridge open so Android Auto music stays paused and car hands-free mic remains stable
+     *    for the entire recording.
+     */
+    @Synchronized
+    fun onAudioActivityChanged(
+        playbacks: List<ActivePlaybackStream>,
+        recordings: List<ActiveRecordingStream>,
+        nowMs: Long
+    ): PolicySnapshot {
+        pruneExpiredBackgroundState(nowMs)
+        lastKnownPlaybacks = playbacks
+        lastKnownRecordings = recordings
+
+        val hasVoiceOrA11y = playbacks.any { stream ->
+            !stream.isOwnSilentTrack && (
+                stream.usage == ActivePlaybackStream.USAGE_VOICE_COMMUNICATION ||
+                    stream.usage == ActivePlaybackStream.USAGE_VOICE_COMMUNICATION_SIGNALLING ||
+                    stream.usage == ActivePlaybackStream.USAGE_ASSISTANCE_ACCESSIBILITY
+                )
+        }
+
+        val nonNativeContextAllowed =
+            screenInteractive || externalAudioPlaying || backgroundLatchedApp != null || nowMs < exitGraceUntilMs
+        val mpContextApp = if (nonNativeContextAllowed) {
+            listOfNotNull(
+                foregroundApp,
+                backgroundLatchedApp,
+                graceApp.takeIf { nowMs < exitGraceUntilMs }
+            ).firstOrNull { !it.usesNativeAaMedia && config.isAppEnabled(it) }
+        } else {
+            null
+        }
+
+        val mpMediaCount = countMarcoPoloEligibleMediaStreams(playbacks)
+        if (mpMediaCount < baselineMarcoPoloMediaCount) {
+            baselineMarcoPoloMediaCount = mpMediaCount
+        }
+        val hasMpMedia = mpContextApp != null && mpMediaCount > baselineMarcoPoloMediaCount
+        if (hasMpMedia) {
+            baselineMarcoPoloMediaCount = 0
+        }
+
+        val hasMpRecording = mpContextApp != null && recordings.any { rec ->
+            !rec.isSilenced && isMarcoPoloRecordingSource(rec.audioSource)
+        }
+
+        watchedAppMediaStreamActive = hasMpMedia
+        concurrentOtherMediaActive = playbacks.any { stream ->
+            !stream.isOwnSilentTrack &&
+                stream.usage == ActivePlaybackStream.USAGE_MEDIA &&
+                stream.contentType != ActivePlaybackStream.CONTENT_TYPE_SPEECH &&
+                stream.contentType != ActivePlaybackStream.CONTENT_TYPE_MOVIE
+        }
+
+        return onExternalAudioActiveChanged(hasVoiceOrA11y || hasMpMedia || hasMpRecording, nowMs)
+    }
+
+    private fun countMarcoPoloEligibleMediaStreams(playbacks: List<ActivePlaybackStream>): Int {
+        return playbacks.count { stream ->
+            !stream.isOwnSilentTrack &&
+                stream.usage == ActivePlaybackStream.USAGE_MEDIA &&
+                (stream.contentType == ActivePlaybackStream.CONTENT_TYPE_SPEECH ||
+                    stream.contentType == ActivePlaybackStream.CONTENT_TYPE_MOVIE)
+        }
+    }
+
+    private fun isMarcoPoloRecordingSource(source: Int): Boolean = when (source) {
+        ActiveRecordingStream.SOURCE_DEFAULT,
+        ActiveRecordingStream.SOURCE_MIC,
+        ActiveRecordingStream.SOURCE_CAMCORDER,
+        ActiveRecordingStream.SOURCE_VOICE_COMMUNICATION,
+        ActiveRecordingStream.SOURCE_UNPROCESSED -> true
+        else -> false
+    }
+
     @Synchronized
     fun onExternalAudioActiveChanged(active: Boolean, nowMs: Long): PolicySnapshot {
         val previouslyActive = externalAudioPlaying
         externalAudioPlaying = active
+        if (!active) {
+            watchedAppMediaStreamActive = false
+        }
 
         if (active) {
             suppressedUntilPlayback = false
@@ -278,6 +386,12 @@ class BridgePolicy {
 
     @Synchronized
     fun isExternalAudioPlaying(): Boolean = externalAudioPlaying
+
+    @Synchronized
+    fun isWatchedAppMediaStreamActive(): Boolean = watchedAppMediaStreamActive
+
+    @Synchronized
+    fun hasConcurrentOtherMediaPlayback(): Boolean = concurrentOtherMediaActive
 
     @Synchronized
     fun onAudioModeChanged(newMode: Int, nowMs: Long): PolicySnapshot {
@@ -569,7 +683,8 @@ class BridgePolicy {
         val scoRem = maxOf(0L, scoHoldUntilMs - nowMs)
         val exitRem = maxOf(0L, exitGraceUntilMs - nowMs)
         return "aaConnected=$aaConnected(settleRem=${settleRem}ms), screenUnlocked=$screenInteractive, " +
-            "extAudioPlaying=$externalAudioPlaying, audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
+            "extAudioPlaying=$externalAudioPlaying(mpMedia=$watchedAppMediaStreamActive, baselineSpeech=$baselineMarcoPoloMediaCount), " +
+            "audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
             "suppressedVisit=$suppressedForCurrentVisit, suppressedUntilPlay=$suppressedUntilPlayback, " +
             "reassertsInWindow=$recentReasserts/$MAX_REASSERTIONS_IN_WINDOW, " +
             "scoGraceRem=${scoRem}ms, exitGraceRem=${exitRem}ms"

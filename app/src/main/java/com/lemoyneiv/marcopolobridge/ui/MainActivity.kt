@@ -370,9 +370,16 @@ class MainActivity : AppCompatActivity() {
         val txtDetails = findViewById<TextView>(R.id.txtStatusDetails)
         val btnToggle = findViewById<MaterialButton>(R.id.btnManualToggle)
 
+        val btGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+        val a11yEnabled = MarcoPoloAccessibilityService.isEnabledInSettings(this)
+
         val active = st.snapshot.shouldHoldBridge
         val armedManual = st.snapshot.manualHold && !active
         txtHeadline.text = when {
+            !btGranted || !a11yEnabled -> "⚠️ Setup Needed — Complete Checklist Below"
             active -> "● Active — ${st.snapshot.reason}"
             armedManual -> "◐ Armed — ${st.snapshot.reason}"
             st.androidAutoConnected -> "● Armed — ${st.snapshot.reason}"
@@ -380,9 +387,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         val aaLabel = if (st.androidAutoConnected) "Connected (Projecting)" else "Not connected"
-        val btTarget = st.activeBtDeviceName ?: "None detected"
+        val btTarget = st.activeBtDeviceName ?: if (!btGranted) "Bluetooth permission needed" else "None detected"
         val commCurrent = st.currentCommDeviceLabel ?: "Default"
-        val a11yLabel = if (MarcoPoloAccessibilityService.isEnabledInSettings(this)) {
+        val a11yLabel = if (a11yEnabled) {
             "Enabled (Marco Polo & Speechify)"
         } else {
             "Not enabled yet"

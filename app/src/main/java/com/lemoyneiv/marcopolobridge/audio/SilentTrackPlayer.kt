@@ -27,7 +27,8 @@ class SilentTrackPlayer(
     private val describeDevice: (AudioDeviceInfo?) -> String = { dev ->
         if (dev == null) "null" else "id=${dev.id} ${DiagnosticFormat.audioDeviceTypeName(dev.type)}"
     },
-    private val onDiagnosticEvent: ((String) -> Unit)? = null
+    private val onDiagnosticEvent: ((String) -> Unit)? = null,
+    private val onVoiceRouteChanged: ((AudioDeviceInfo?) -> Unit)? = null
 ) {
     private var voicePrimerTrack: AudioTrack? = null
     private var mediaKeepaliveTrack: AudioTrack? = null
@@ -35,6 +36,7 @@ class SilentTrackPlayer(
     private val voiceRoutingListener = AudioRouting.OnRoutingChangedListener { router ->
         val routed = runCatching { router?.routedDevice }.getOrNull()
         onDiagnosticEvent?.invoke("voicePrimer routedDevice changed -> [${describeDevice(routed)}]")
+        onVoiceRouteChanged?.invoke(routed)
     }
 
     private val mediaRoutingListener = AudioRouting.OnRoutingChangedListener { router ->
@@ -102,6 +104,7 @@ class SilentTrackPlayer(
             onDiagnosticEvent?.invoke(
                 "voicePrimer started (session=${track.audioSessionId}, state=${DiagnosticFormat.playStateName(track.playState)}, initialRoute=[${describeDevice(routed)}])"
             )
+            onVoiceRouteChanged?.invoke(routed)
         }.onFailure { e ->
             Log.w(TAG, "Failed to start voice primer track", e)
             isVoicePrimerPlaying = false
@@ -198,6 +201,14 @@ class SilentTrackPlayer(
     fun stopAll() {
         stopVoicePrimer()
         stopMediaKeepalive()
+    }
+
+    @Synchronized
+    fun isVoicePrimerRoutedToBt(): Boolean {
+        val dev = runCatching { voicePrimerTrack?.routedDevice }.getOrNull() ?: return false
+        return dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
     }
 
     @Synchronized

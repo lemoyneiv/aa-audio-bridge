@@ -116,3 +116,39 @@ data class PolicySnapshot(
     val targetAppForeground: Boolean
         get() = foregroundApp != null
 }
+
+data class ActivePlaybackStream(
+    val usage: Int,
+    val contentType: Int,
+    val isOwnSilentTrack: Boolean = false
+) {
+    companion object {
+        // Mirrors android.media.AudioAttributes constants for pure-JVM testability
+        const val USAGE_UNKNOWN = 0
+        const val USAGE_MEDIA = 1
+        const val USAGE_VOICE_COMMUNICATION = 2
+        const val USAGE_VOICE_COMMUNICATION_SIGNALLING = 3
+        const val USAGE_ASSISTANCE_ACCESSIBILITY = 11
+
+        const val CONTENT_TYPE_UNKNOWN = 0
+        const val CONTENT_TYPE_SPEECH = 1
+        const val CONTENT_TYPE_MUSIC = 2
+        const val CONTENT_TYPE_MOVIE = 3
+        const val CONTENT_TYPE_SONIFICATION = 4
+    }
+}
+
+data class ActiveRecordingStream(
+    val audioSource: Int,
+    val isSilenced: Boolean = false
+) {
+    companion object {
+        // Mirrors android.media.MediaRecorder.AudioSource constants for pure-JVM testability
+        const val SOURCE_DEFAULT = 0
+        const val SOURCE_MIC = 1
+        const val SOURCE_CAMCORDER = 5
+        const val SOURCE_VOICE_RECOGNITION = 6
+        const val SOURCE_VOICE_COMMUNICATION = 7
+        const val SOURCE_UNPROCESSED = 9
+    }
+}

@@ -231,10 +231,16 @@ class BridgeDiagnosticLogger private constructor(context: Context) {
         val scoOn = runCatching { audioManager.isBluetoothScoOn }.getOrDefault(false)
         val spkOn = runCatching { audioManager.isSpeakerphoneOn }.getOrDefault(false)
         val musicActive = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+        val musicVol = runCatching {
+            "${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)}/${audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+        }.getOrDefault("?")
+        val voiceVol = runCatching {
+            "${audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/${audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)}"
+        }.getOrDefault("?")
         val playbacks = runCatching {
             audioManager.activePlaybackConfigurations.joinToString(", ") { describePlaybackConfig(it) }
         }.getOrDefault("?")
-        return "mode=$mode, commDev=[$commDev], btScoOn=$scoOn, speakerOn=$spkOn, musicActive=$musicActive, hfp=${describeHfpAudioLinks()}, a2dp=${describeA2dpLinks()}, tracks=[$silentTracksSummary], playbacks=[$playbacks]"
+        return "mode=$mode, commDev=[$commDev], btScoOn=$scoOn, speakerOn=$spkOn, musicActive=$musicActive, musicVol=$musicVol, voiceVol=$voiceVol, hfp=${describeHfpAudioLinks()}, a2dp=${describeA2dpLinks()}, tracks=[$silentTracksSummary], playbacks=[$playbacks]"
     }
 
     @Suppress("DEPRECATION")
