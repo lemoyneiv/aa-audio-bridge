@@ -34,13 +34,14 @@ When connected to Wireless Android Auto on a Pixel phone:
 
 ## One-Time Pixel 8 Setup (~60 Seconds)
 
-1. **Install the APK** (`car-audio-bridge-v1.7.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
+1. **Install the APK** (`car-audio-bridge-v1.7.1.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
 2. Open **Car Audio Bridge** and follow the setup card:
    - **Step 1 — Grant Permissions**: Tap **Grant Permissions** to allow **Nearby devices** (`BLUETOOTH_CONNECT`) and **Notifications**.
    - **Step 2 — Enable Auto-Detect (Accessibility)**:
      - *Note for sideloaded APKs on Pixel (Android 13+)*: If the Accessibility toggle says **"Restricted setting"**, tap **1. App Info** in the app → tap the top-right **⋮** menu → tap **Allow restricted settings**, then tap **2. Accessibility** and turn on **Car Audio Bridge**. *(Installing via `adb install` skips Android's restricted-setting step automatically.)*
    - **Step 3 — Unrestricted Battery**: Tap **Open App Battery Settings** → **App battery usage** → select **Unrestricted**.
    - **Step 4 — Enable Android Auto Unknown Sources**: So Android Auto displays the **Car Audio Bridge** car control app and **Marco Polo Audio Active** notification controls on the Ioniq 5 screen, open **Android Auto Settings** → scroll to the bottom and tap **Version** 10 times → tap top-right **⋮** → **Developer settings** → check **Unknown sources**.
+   - **Step 5 — Turn Off Marco Polo Privacy Mode**: Open **Marco Polo** → **Settings** (gear icon) → **Advanced** → turn **OFF Privacy Mode**. *(Wireless Android Auto disconnects Bluetooth A2DP ~120 seconds into a drive while keeping Bluetooth HFP active; leaving Marco Polo's raise-to-ear Privacy Mode enabled causes its proximity sensor to auto-pause videos after ~0.4 s whenever the phone is not held to your ear.)*
 
 You can also add the **Car Audio Bridge** Quick Settings tile in the Pixel notification shade for 1-tap manual control anytime.
 

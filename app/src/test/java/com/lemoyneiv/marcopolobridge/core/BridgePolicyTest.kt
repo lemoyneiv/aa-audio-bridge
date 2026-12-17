@@ -588,4 +588,68 @@ class BridgePolicyTest {
         policyWithMp.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 22_000L)
         assertTrue(policyWithMp.shouldAcceptCarCardPlay(22_500L))
     }
+
+    @Test
+    fun `carCardPaused stays paused while Marco Polo chat-screen CAMCORDER recording remains open and clears when phone playback resumes`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+
+        val mpStream = ActivePlaybackStream(
+            usage = ActivePlaybackStream.USAGE_MEDIA,
+            contentType = ActivePlaybackStream.CONTENT_TYPE_SPEECH
+        )
+        val chatCamcorder = ActiveRecordingStream(
+            audioSource = ActiveRecordingStream.SOURCE_CAMCORDER
+        )
+
+        // Marco Polo chat thread has CAMCORDER open continuously while playing a video clip
+        val playing = policy.onAudioActivityChanged(
+            playbacks = listOf(mpStream),
+            recordings = listOf(chatCamcorder),
+            nowMs = 6_000L
+        )
+        assertTrue(playing.shouldHoldBridge)
+        assertTrue(playing.shouldEngageBtCommRoute)
+        assertTrue(policy.isPlaybackStreamActive())
+
+        // Driver taps Pause on the Android Auto notification card
+        val pausedImmediate = policy.setCarCardPaused(true, 9_000L)
+        assertTrue(pausedImmediate.carCardPaused)
+        assertFalse(pausedImmediate.shouldEngageBtCommRoute)
+
+        // 50ms later, Marco Polo's video player pauses (playbacks = empty), while chat-screen
+        // CAMCORDER recording stays open -> MUST remain paused with BT HFP disengaged!
+        val afterPlayerStops = policy.onAudioActivityChanged(
+            playbacks = emptyList(),
+            recordings = listOf(chatCamcorder),
+            nowMs = 9_050L
+        )
+        assertTrue(afterPlayerStops.shouldHoldBridge)
+        assertTrue(afterPlayerStops.carCardPaused)
+        assertFalse(afterPlayerStops.shouldEngageBtCommRoute)
+        assertFalse(policy.isPlaybackStreamActive())
+        assertTrue(policy.isExternalAudioPlaying())
+
+        // Subsequent recording callback while still paused also preserves carCardPaused
+        val stillPaused = policy.onAudioActivityChanged(
+            playbacks = emptyList(),
+            recordings = listOf(chatCamcorder),
+            nowMs = 15_000L
+        )
+        assertTrue(stillPaused.carCardPaused)
+        assertFalse(stillPaused.shouldEngageBtCommRoute)
+
+        // User taps Play directly on the phone -> playback stream resumes, automatically clearing
+        // carCardPaused and re-engaging Car Bluetooth HFP!
+        val resumedOnPhone = policy.onAudioActivityChanged(
+            playbacks = listOf(mpStream),
+            recordings = listOf(chatCamcorder),
+            nowMs = 18_000L
+        )
+        assertFalse(resumedOnPhone.carCardPaused)
+        assertTrue(resumedOnPhone.shouldHoldBridge)
+        assertTrue(resumedOnPhone.shouldEngageBtCommRoute)
+        assertTrue(policy.isPlaybackStreamActive())
+    }
 }

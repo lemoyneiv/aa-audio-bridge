@@ -364,6 +364,22 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="Open Android Auto Settings" />
+
+                <!-- Step 5: Marco Polo Privacy Mode -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="5. Turn Off Marco Polo 'Privacy Mode'"
+                    android:textAppearance="?attr/textAppearanceBodyLarge"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="In Marco Polo -> Settings (gear icon) -> Advanced -> turn OFF 'Privacy Mode'. Otherwise, ~2 min into Wireless Android Auto (when the car drops Bluetooth A2DP), Marco Polo's ear-proximity sensor mistakes Car Bluetooth routing for Privacy Mode and auto-pauses videos after ~0.4 s."
+                    android:textAppearance="?attr/textAppearanceBodySmall" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

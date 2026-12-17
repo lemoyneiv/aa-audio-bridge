@@ -66,6 +66,8 @@ class BridgePolicy {
     /** True strictly when the phone screen is interactive AND unlocked (not on Keyguard). */
     private var screenInteractive: Boolean = true
     private var externalAudioPlaying: Boolean = false
+    private var playbackStreamActive: Boolean = false
+    private var awaitingPausePlaybackStop: Boolean = false
     private var watchedAppMediaStreamActive: Boolean = false
     private var concurrentOtherMediaActive: Boolean = false
     private var lastKnownPlaybacks: List<ActivePlaybackStream> = emptyList()
@@ -81,6 +83,7 @@ class BridgePolicy {
         carCardPaused = false
         carCardPausedUntilMs = 0L
         carCardPausedApp = null
+        awaitingPausePlaybackStop = false
     }
 
     @Synchronized
@@ -335,7 +338,12 @@ class BridgePolicy {
                 stream.contentType != ActivePlaybackStream.CONTENT_TYPE_MOVIE
         }
 
-        return onExternalAudioActiveChanged(hasVoiceOrA11y || hasMpMedia || hasMpRecording, nowMs)
+        val hasPlayback = hasVoiceOrA11y || hasMpMedia
+        return applyAudioActivityState(
+            active = hasPlayback || hasMpRecording,
+            playbackActive = hasPlayback,
+            nowMs = nowMs
+        )
     }
 
     private fun countMarcoPoloEligibleMediaStreams(playbacks: List<ActivePlaybackStream>): Int {
@@ -358,24 +366,45 @@ class BridgePolicy {
 
     @Synchronized
     fun onExternalAudioActiveChanged(active: Boolean, nowMs: Long): PolicySnapshot {
-        val previouslyActive = externalAudioPlaying
-        externalAudioPlaying = active
         if (!active) {
             watchedAppMediaStreamActive = false
         }
+        return applyAudioActivityState(active = active, playbackActive = active, nowMs = nowMs)
+    }
+
+    private fun applyAudioActivityState(
+        active: Boolean,
+        playbackActive: Boolean,
+        nowMs: Long
+    ): PolicySnapshot {
+        val previouslyActive = externalAudioPlaying
+        val previouslyPlaybackActive = playbackStreamActive
+        externalAudioPlaying = active
+        playbackStreamActive = playbackActive
+
+        if (!playbackActive) {
+            awaitingPausePlaybackStop = false
+        }
+
+        val phonePlaybackJustResumedWhilePaused =
+            carCardPaused && playbackActive && !previouslyPlaybackActive && !awaitingPausePlaybackStop
 
         if (active) {
-            // If user resumed playback directly on the phone while paused from the car card,
-            // automatically clear car-card pause and re-engage Car Bluetooth!
-            clearCarCardPause()
-            suppressedUntilPlayback = false
-            scoHoldUntilMs = 0L
-            foregroundEnteredAtMs = nowMs
-            if (!previouslyActive) {
-                resetReassertionBudget()
+            if (phonePlaybackJustResumedWhilePaused) {
+                // User tapped Play directly on the phone while paused from the car card ->
+                // automatically clear car-card pause and re-engage Car Bluetooth!
+                clearCarCardPause()
             }
-            if (backgroundLatchedApp != null || foregroundApp != null) {
-                exitGraceUntilMs = 0L
+            if (!carCardPaused) {
+                suppressedUntilPlayback = false
+                scoHoldUntilMs = 0L
+                foregroundEnteredAtMs = nowMs
+                if (!previouslyActive || (!previouslyPlaybackActive && playbackActive)) {
+                    resetReassertionBudget()
+                }
+                if (backgroundLatchedApp != null || foregroundApp != null) {
+                    exitGraceUntilMs = 0L
+                }
             }
         } else if (previouslyActive) {
             if (carCardPaused) {
@@ -413,10 +442,10 @@ class BridgePolicy {
     }
 
     /**
-     * Pauses or resumes the active watched session from the Android Auto media player card.
-     * While `paused == true`, `shouldHoldBridge` remains true (keeping the Marco Polo card on the
-     * Android Auto screen in `STATE_PAUSED` with a `Play` button and keeping background AA music
-     * paused), while `shouldEngageBtCommRoute` drops to false so the car exits HFP call mode.
+     * Pauses or resumes the active watched session from the Android Auto car controls.
+     * While `paused == true`, `shouldHoldBridge` remains true (keeping the Marco Polo card live on
+     * Android Auto with a `Resume` button and keeping background AA music paused), while
+     * `shouldEngageBtCommRoute` drops to false so the car exits HFP call mode.
      */
     @Synchronized
     fun setCarCardPaused(paused: Boolean, nowMs: Long): PolicySnapshot {
@@ -429,6 +458,7 @@ class BridgePolicy {
             carCardPaused = true
             carCardPausedUntilMs = nowMs + CAR_CARD_PAUSE_TIMEOUT_MS
             carCardPausedApp = app
+            awaitingPausePlaybackStop = playbackStreamActive
             scoHoldUntilMs = 0L
             exitGraceUntilMs = 0L
         } else if (carCardPaused) {
@@ -450,10 +480,9 @@ class BridgePolicy {
     fun isCarCardPaused(): Boolean = carCardPaused
 
     /**
-     * Guards `MediaSessionCompat.Callback.onPlay()` against Android Auto's automatic startup
-     * media auto-resume (`t < 8s` after AA connect when no watched app is open), while allowing
-     * genuine Play taps on the Android Auto card whenever a watched app is open, paused, or after
-     * startup has completed.
+     * Guards `onPlay()` against automatic startup media auto-resume (`t < 8s` after AA connect
+     * when no watched app is open), while allowing genuine Play/Resume taps whenever a watched app
+     * is open, paused, or after startup has completed.
      */
     @Synchronized
     fun shouldAcceptCarCardPlay(nowMs: Long): Boolean {
@@ -487,6 +516,9 @@ class BridgePolicy {
 
     @Synchronized
     fun isExternalAudioPlaying(): Boolean = externalAudioPlaying
+
+    @Synchronized
+    fun isPlaybackStreamActive(): Boolean = playbackStreamActive
 
     @Synchronized
     fun isWatchedAppMediaStreamActive(): Boolean = watchedAppMediaStreamActive
@@ -798,7 +830,7 @@ class BridgePolicy {
         val scoRem = maxOf(0L, scoHoldUntilMs - nowMs)
         val exitRem = maxOf(0L, exitGraceUntilMs - nowMs)
         return "aaConnected=$aaConnected(settleRem=${settleRem}ms), screenUnlocked=$screenInteractive, " +
-            "extAudioPlaying=$externalAudioPlaying(mpMedia=$watchedAppMediaStreamActive, baselineSpeech=$baselineMarcoPoloMediaCount), " +
+            "extAudioPlaying=$externalAudioPlaying(playStream=$playbackStreamActive, mpMedia=$watchedAppMediaStreamActive, baselineSpeech=$baselineMarcoPoloMediaCount), " +
             "carCardPaused=$carCardPaused, audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
             "suppressedVisit=$suppressedForCurrentVisit, suppressedUntilPlay=$suppressedUntilPlayback, " +
             "reassertsInWindow=$recentReasserts/$MAX_REASSERTIONS_IN_WINDOW, " +

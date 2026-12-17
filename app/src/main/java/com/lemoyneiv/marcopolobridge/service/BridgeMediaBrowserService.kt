@@ -188,13 +188,32 @@ class BridgeMediaBrowserService : Service() {
                 ),
                 0
             )
+            // Gearhead dispatches CarAppExtender notification action PendingIntents with a
+            // non-null fillInIntent (mirroring CarPendingIntent.getCarApp, which forces
+            // FLAG_MUTABLE). Explicit ComponentName + action keeps FLAG_MUTABLE safe on API 34+.
+            val carTogglePauseIntent = PendingIntent.getBroadcast(
+                this,
+                if (paused) 41 else 40,
+                Intent(togglePauseAction).setComponent(
+                    ComponentName(this, BridgeActionReceiver::class.java)
+                ),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            val carReleaseIntent = PendingIntent.getBroadcast(
+                this,
+                42,
+                Intent(BridgeActionReceiver.ACTION_RELEASE).setComponent(
+                    ComponentName(this, BridgeActionReceiver::class.java)
+                ),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
             val carExtender = CarAppExtender.Builder()
                 .setContentTitle(title)
                 .setContentText(carSubtitle)
                 .setSmallIcon(R.drawable.ic_bridge_status)
                 .setContentIntent(openCarAppIntent)
-                .addAction(toggleIcon, toggleLabel, togglePauseIntent)
-                .addAction(R.drawable.ic_action_release, "Release", releaseIntent)
+                .addAction(toggleIcon, toggleLabel, carTogglePauseIntent)
+                .addAction(R.drawable.ic_action_release, "Release", carReleaseIntent)
                 .setImportance(
                     if (carHeadsUpAlert) {
                         NotificationManagerCompat.IMPORTANCE_HIGH

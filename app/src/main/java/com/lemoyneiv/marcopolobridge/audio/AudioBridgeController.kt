@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.KeyguardManager
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -248,7 +249,7 @@ class AudioBridgeController private constructor(context: Context) {
                 logPlayback = true,
                 logRecording = false
             )
-            if (policy.isExternalAudioPlaying() && suppressMediaFocusUntilMs > 0L) {
+            if (policy.isPlaybackStreamActive() && suppressMediaFocusUntilMs > 0L) {
                 suppressMediaFocusUntilMs = 0L
                 mainHandler.removeCallbacks(unsuppressFocusRunnable)
             }
@@ -285,8 +286,18 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
+    private val disconnectingBtAddresses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            for (dev in addedDevices) {
+                if (isBtCommDeviceType(dev.type) && hasBtConnectPermission()) {
+                    val addr = runCatching { dev.address?.trim()?.uppercase().orEmpty() }.getOrDefault("")
+                    if (addr.isNotEmpty()) {
+                        disconnectingBtAddresses.remove(addr)
+                    }
+                }
+            }
             val list = addedDevices.joinToString(", ") { diagnostics.describeAudioDevice(it) }
             diagnostics.log("DEVICES", "Added (${addedDevices.size}): [$list]")
             reconcile()
@@ -354,6 +365,21 @@ class AudioBridgeController private constructor(context: Context) {
                         "BT_SCO",
                         "HFP_CONNECTION_STATE_CHANGED: ${DiagnosticFormat.btProfileConnectionStateName(prev)} -> ${DiagnosticFormat.btProfileConnectionStateName(state)} dev=${diagnostics.describeBluetoothDevice(dev)}"
                     )
+                    val addr = runCatching { dev?.address?.trim()?.uppercase().orEmpty() }.getOrDefault("")
+                    if (addr.isNotEmpty()) {
+                        when (state) {
+                            BluetoothProfile.STATE_DISCONNECTING,
+                            BluetoothProfile.STATE_DISCONNECTED -> {
+                                disconnectingBtAddresses.add(addr)
+                                cancelPendingRouteChecks()
+                                reconcile()
+                            }
+                            BluetoothProfile.STATE_CONNECTED -> {
+                                disconnectingBtAddresses.remove(addr)
+                                reconcile()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -564,14 +590,14 @@ class AudioBridgeController private constructor(context: Context) {
             val snap = policy.evaluate(t)
             diagnostics.log(
                 "AA_CARD",
-                "onCarCardPauseRequested($source): hold=${snap.shouldHoldBridge}, carPaused=${snap.carCardPaused}, manual=${snap.manualHold}, extAudio=${policy.isExternalAudioPlaying()}, active=${snap.activeApp}"
+                "onCarCardPauseRequested($source): hold=${snap.shouldHoldBridge}, carPaused=${snap.carCardPaused}, manual=${snap.manualHold}, playActive=${policy.isPlaybackStreamActive()}, extAudio=${policy.isExternalAudioPlaying()}, active=${snap.activeApp}"
             )
             if (snap.carCardPaused) return@post
             val canPauseWatchedSession =
                 policy.isExternalAudioPlaying() ||
                     (snap.shouldHoldBridge && !snap.manualHold && snap.activeApp != null)
             if (canPauseWatchedSession) {
-                pausedActiveStream = policy.isExternalAudioPlaying()
+                pausedActiveStream = policy.isPlaybackStreamActive()
                 requestPauseOverlayFocus(source)
                 policy.setCarCardPaused(true, now())
                 reconcile()
@@ -628,11 +654,11 @@ class AudioBridgeController private constructor(context: Context) {
     fun onCarCardReleaseRequested(source: String) {
         mainHandler.post {
             val shouldEvictWatchedPlayer =
-                (pausedActiveStream && !policy.isExternalAudioPlaying()) ||
+                (pausedActiveStream && !policy.isPlaybackStreamActive()) ||
                     policy.isWatchedAppMediaStreamActive()
             diagnostics.log(
                 "MANUAL",
-                "onCarCardReleaseRequested($source): evictWatchedPlayer=$shouldEvictWatchedPlayer, pausedActiveStream=$pausedActiveStream, mpMedia=${policy.isWatchedAppMediaStreamActive()}"
+                "onCarCardReleaseRequested($source): evictWatchedPlayer=$shouldEvictWatchedPlayer, pausedActiveStream=$pausedActiveStream, playActive=${policy.isPlaybackStreamActive()}, mpMedia=${policy.isWatchedAppMediaStreamActive()}"
             )
             pausedActiveStream = false
             suppressMediaFocusUntilMs = 0L
@@ -715,7 +741,7 @@ class AudioBridgeController private constructor(context: Context) {
         }
 
         if (!snap.carCardPaused && !keepPauseOverlayTemporarily && (pauseOverlayFocusRequest != null || pausedActiveStream)) {
-            val evictPaused = pausedActiveStream && !policy.isExternalAudioPlaying()
+            val evictPaused = pausedActiveStream && !policy.isPlaybackStreamActive()
             pausedActiveStream = false
             if (evictPaused) {
                 evictWatchedPlayerAndAbandonPauseOverlay("pauseCleared")
@@ -759,21 +785,26 @@ class AudioBridgeController private constructor(context: Context) {
             silentPlayer.setMediaKeepaliveActive(snap.shouldPlaySilentMediaKeepalive)
 
             if (snap.shouldEngageBtCommRoute) {
-                val wasEngaged = commRouteEngaged
                 val target = resolveTargetBtDevice()
-                silentPlayer.setVoicePrimerActive(true)
                 if (target == null) {
                     logNullTargetIfNeeded("reconcile")
-                }
-                commRouteEngaged = true
-                applyBtCommunicationRoute(
-                    target?.second,
-                    forceSet = !wasEngaged,
-                    source = if (wasEngaged) "reconcileMaintain" else "reconcileEngage"
-                )
-                if (!wasEngaged) {
-                    mainHandler.removeCallbacks(postRouteDiagnosticRunnable)
-                    mainHandler.postDelayed(postRouteDiagnosticRunnable, 850L)
+                    cancelPendingRouteChecks()
+                    if (commRouteEngaged) {
+                        releaseBtCommunicationRoute("targetUnavailable")
+                    }
+                } else {
+                    val wasEngaged = commRouteEngaged
+                    silentPlayer.setVoicePrimerActive(true)
+                    commRouteEngaged = true
+                    applyBtCommunicationRoute(
+                        target.second,
+                        forceSet = !wasEngaged,
+                        source = if (wasEngaged) "reconcileMaintain" else "reconcileEngage"
+                    )
+                    if (!wasEngaged) {
+                        mainHandler.removeCallbacks(postRouteDiagnosticRunnable)
+                        mainHandler.postDelayed(postRouteDiagnosticRunnable, 850L)
+                    }
                 }
             } else {
                 cancelPendingRouteChecks()
@@ -1160,11 +1191,16 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
+    private fun isDisconnectingBtCandidate(candidate: CommDeviceCandidate): Boolean {
+        val addr = candidate.address.trim().uppercase()
+        return addr.isNotEmpty() && addr in disconnectingBtAddresses
+    }
+
     private fun resolveTargetBtDevice(): Pair<CommDeviceCandidate, AudioDeviceInfo>? {
         val rawDevices = runCatching { audioManager.availableCommunicationDevices }
             .getOrElse { emptyList() }
         val byId = rawDevices.associateBy { it.id }
-        val candidates = rawDevices.map { toCandidate(it) }
+        val candidates = rawDevices.map { toCandidate(it) }.filterNot { isDisconnectingBtCandidate(it) }
         val chosen = policy.selectTargetCommDevice(candidates) ?: return null
         val info = byId[chosen.id] ?: return null
         return chosen to info
@@ -1173,7 +1209,9 @@ class AudioBridgeController private constructor(context: Context) {
     fun listBluetoothCommCandidates(): List<CommDeviceCandidate> {
         val rawDevices = runCatching { audioManager.availableCommunicationDevices }
             .getOrElse { emptyList() }
-        return rawDevices.map { toCandidate(it) }.filter { it.isBluetoothComm }
+        return rawDevices
+            .map { toCandidate(it) }
+            .filter { it.isBluetoothComm && !isDisconnectingBtCandidate(it) }
     }
 
     private fun toCandidate(info: AudioDeviceInfo): CommDeviceCandidate {
