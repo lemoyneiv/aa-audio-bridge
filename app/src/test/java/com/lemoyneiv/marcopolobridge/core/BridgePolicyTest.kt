@@ -496,4 +496,96 @@ class BridgePolicyTest {
         assertTrue(soloPolo.shouldHoldBridge)
         assertTrue(soloPolo.shouldEngageBtCommRoute)
     }
+
+    @Test
+    fun `Android Auto player card Pause drops BT HFP while keeping card live, and Play re-opens BT HFP`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        val playing = policy.onExternalAudioActiveChanged(true, 6_000L)
+        assertTrue(playing.shouldHoldBridge)
+        assertTrue(playing.shouldEngageBtCommRoute)
+        assertFalse(playing.carCardPaused)
+
+        // Driver taps Pause on the Android Auto player card -> pauses Marco Polo stream,
+        // keeps AA card visible in STATE_PAUSED (shouldHoldBridge=true, carCardPaused=true),
+        // and drops Car Bluetooth HFP call mode (shouldEngageBtCommRoute=false)!
+        val paused = policy.setCarCardPaused(true, 9_000L)
+        policy.onExternalAudioActiveChanged(false, 9_050L)
+        val pausedAfterStreamStops = policy.evaluate(9_100L)
+        assertTrue(paused.carCardPaused)
+        assertTrue(pausedAfterStreamStops.shouldHoldBridge)
+        assertTrue(pausedAfterStreamStops.carCardPaused)
+        assertFalse(pausedAfterStreamStops.shouldEngageBtCommRoute)
+        assertFalse(pausedAfterStreamStops.shouldPlaySilentMediaKeepalive)
+        assertEquals(WatchedApp.MARCO_POLO, pausedAfterStreamStops.activeApp)
+
+        // Still paused 25s later (past normal 10s inter-clip timeout)
+        val stillPaused25s = policy.evaluate(34_000L)
+        assertTrue(stillPaused25s.shouldHoldBridge)
+        assertTrue(stillPaused25s.carCardPaused)
+        assertFalse(stillPaused25s.shouldEngageBtCommRoute)
+
+        // Driver taps Play on the Android Auto player card -> immediately re-opens BT HFP route
+        // for 3.5s warm window while Marco Polo resumes playback!
+        val resumed = policy.setCarCardPaused(false, 35_000L)
+        assertTrue(resumed.shouldHoldBridge)
+        assertFalse(resumed.carCardPaused)
+        assertTrue(resumed.shouldEngageBtCommRoute)
+        assertEquals(WatchedApp.MARCO_POLO, resumed.activeApp)
+    }
+
+    @Test
+    fun `carCardPaused clears automatically on phone resume, Home or lockscreen exit, manual release, or Spotify focus claim`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 1_000L)
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 5_000L)
+        policy.onExternalAudioActiveChanged(true, 6_000L)
+
+        // 1. Resuming playback directly on the phone clears carCardPaused and re-engages BT HFP
+        policy.setCarCardPaused(true, 8_000L)
+        policy.onExternalAudioActiveChanged(false, 8_040L)
+        assertTrue(policy.isCarCardPaused())
+        val phoneResumed = policy.onExternalAudioActiveChanged(true, 12_000L)
+        assertFalse(phoneResumed.carCardPaused)
+        assertTrue(phoneResumed.shouldHoldBridge)
+        assertTrue(phoneResumed.shouldEngageBtCommRoute)
+
+        // 2. Swiping Home while paused exits cleanly after 2s exitGraceMs
+        policy.setCarCardPaused(true, 14_000L)
+        policy.onExternalAudioActiveChanged(false, 14_040L)
+        val swipedHome = policy.onForegroundPackageChanged("com.google.android.apps.nexuslauncher", 15_000L)
+        assertFalse(swipedHome.carCardPaused)
+        assertEquals(2_000L, swipedHome.graceRemainingMs)
+        assertFalse(policy.evaluate(17_100L).shouldHoldBridge)
+
+        // 3. Pressing Play on Spotify while paused yields immediately
+        policy.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 20_000L)
+        policy.onExternalAudioActiveChanged(true, 20_500L)
+        policy.setCarCardPaused(true, 22_000L)
+        policy.onExternalAudioActiveChanged(false, 22_050L)
+        val yieldedToSpotify = policy.onMediaAudioFocusLost(25_000L)
+        assertFalse(yieldedToSpotify.carCardPaused)
+        assertFalse(yieldedToSpotify.shouldHoldBridge)
+        assertFalse(yieldedToSpotify.shouldEngageBtCommRoute)
+    }
+
+    @Test
+    fun `shouldAcceptCarCardPlay blocks Gearhead automatic startup onPlay within 8s when idle but accepts genuine Play taps`() {
+        val policy = BridgePolicy()
+        policy.onAndroidAutoConnectionChanged(true, 10_000L)
+
+        // Automatic startup onPlay() from Gearhead at +1s and +7.5s with no watched app open -> rejected!
+        assertFalse(policy.shouldAcceptCarCardPlay(11_000L))
+        assertFalse(policy.shouldAcceptCarCardPlay(17_500L))
+
+        // After 8s startup window -> accepted (enables Manual Hold if explicitly requested)
+        assertTrue(policy.shouldAcceptCarCardPlay(18_000L))
+
+        // Even within 8s of AA connection, if Marco Polo is open or paused on the car card -> accepted!
+        val policyWithMp = BridgePolicy()
+        policyWithMp.onAndroidAutoConnectionChanged(true, 20_000L)
+        policyWithMp.onForegroundPackageChanged(BridgePolicy.PKG_MARCO_POLO, 22_000L)
+        assertTrue(policyWithMp.shouldAcceptCarCardPlay(22_500L))
+    }
 }

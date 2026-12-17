@@ -3,13 +3,14 @@ package com.lemoyneiv.marcopolobridge.core
 import java.util.Locale
 
 /**
- * Pure Kotlin policy & state machine deciding when to hold Android Auto media focus
- * and when to route speech/communication audio to the car's Bluetooth hands-free channel
- * for Marco Polo and Speechify.
+ * Pure Kotlin policy & state machine deciding when to hold Android Auto media focus,
+ * when to route speech/communication audio to the car's Bluetooth hands-free channel,
+ * and how the Android Auto player card Play/Pause/Release controls interact with Marco Polo.
  *
  * Free of Android framework imports so all foreground transitions, transient overlays,
- * lockscreen suppression, sequential video switches, background TTS continuity, cellular
- * call yields, and speakerphone anti-hijack sliding windows are unit-tested on the host JVM.
+ * lockscreen suppression, sequential video switches, car-screen Play/Pause, background TTS
+ * continuity, cellular call yields, and speakerphone anti-hijack sliding windows are
+ * deterministically unit-tested on the host JVM.
  */
 class BridgePolicy {
     companion object {
@@ -25,6 +26,10 @@ class BridgePolicy {
         const val MAX_REASSERTIONS_IN_WINDOW = 8
         const val REASSERT_WINDOW_MS = 4_000L
         const val MIN_REASSERT_GAP_MS = 120L
+
+        const val CAR_CARD_PAUSE_TIMEOUT_MS = 180_000L
+        const val CAR_CARD_RESUME_WARM_MS = 3_500L
+        const val AA_STARTUP_AUTORESUME_GUARD_MS = 8_000L
 
         private val TRANSIENT_OVERLAY_PREFIXES = listOf(
             "com.android.systemui",
@@ -51,6 +56,9 @@ class BridgePolicy {
     private var backgroundLatchedApp: WatchedApp? = null
     private var graceApp: WatchedApp? = null
     private var manualHoldActive: Boolean = false
+    private var carCardPaused: Boolean = false
+    private var carCardPausedUntilMs: Long = 0L
+    private var carCardPausedApp: WatchedApp? = null
     private var suppressedForCurrentVisit: Boolean = false
     private var suppressedUntilPlayback: Boolean = false
     private var aaConnected: Boolean = false
@@ -69,6 +77,12 @@ class BridgePolicy {
 
     private val reassertionTimestamps = ArrayDeque<Long>()
 
+    private fun clearCarCardPause() {
+        carCardPaused = false
+        carCardPausedUntilMs = 0L
+        carCardPausedApp = null
+    }
+
     @Synchronized
     fun updateConfig(newConfig: BridgeConfig, nowMs: Long): PolicySnapshot {
         config = newConfig
@@ -81,6 +95,10 @@ class BridgePolicy {
             graceApp = null
             exitGraceUntilMs = 0L
             scoHoldUntilMs = 0L
+        }
+        val pausedApp = carCardPausedApp
+        if (pausedApp != null && !newConfig.isAppEnabled(pausedApp)) {
+            clearCarCardPause()
         }
         return evaluate(nowMs)
     }
@@ -101,10 +119,12 @@ class BridgePolicy {
                 exitGraceUntilMs = 0L
                 scoHoldUntilMs = 0L
                 baselineMarcoPoloMediaCount = 0
+                clearCarCardPause()
             }
         } else if (!connected) {
             aaConnectedAtMs = 0L
             scoHoldUntilMs = 0L
+            clearCarCardPause()
             if (wasConnected) {
                 // End of Android Auto session -> never carry Manual Hold into next car start
                 manualHoldActive = false
@@ -123,33 +143,43 @@ class BridgePolicy {
      */
     @Synchronized
     fun onScreenInteractiveChanged(interactive: Boolean, nowMs: Long): PolicySnapshot {
-        val wasHolding = computeAutoHold(nowMs)
+        val wasHolding = computeAutoHold(nowMs) || carCardPaused
         val prevInteractive = screenInteractive
         screenInteractive = interactive
         val fg = foregroundApp
-        if (!interactive && prevInteractive && fg != null) {
-            if (externalAudioPlaying) {
-                // Active Polo or non-AA TTS continues seamlessly with the screen locked
-                if (config.keepPlayingInBackground) {
+        if (!interactive && prevInteractive) {
+            if (carCardPaused) {
+                val pausedApp = carCardPausedApp ?: fg
+                clearCarCardPause()
+                if (pausedApp != null && config.exitGraceMs > 0L) {
+                    graceApp = pausedApp
+                    exitGraceUntilMs = nowMs + config.exitGraceMs
+                }
+            }
+            if (fg != null) {
+                if (externalAudioPlaying) {
+                    // Active Polo or non-AA TTS continues seamlessly with the screen locked
+                    if (config.keepPlayingInBackground) {
+                        graceApp = fg
+                    }
+                } else if (wasHolding) {
+                    // Shorten any remaining 10s inter-clip hold to quick exitGraceMs (2s) on lock
+                    val quickExpiry = nowMs + config.exitGraceMs
                     graceApp = fg
-                }
-            } else if (wasHolding) {
-                // Shorten any remaining 10s inter-clip hold to quick exitGraceMs (2s) on lock
-                val quickExpiry = nowMs + config.exitGraceMs
-                graceApp = fg
-                exitGraceUntilMs = if (exitGraceUntilMs > 0L) {
-                    minOf(exitGraceUntilMs, quickExpiry)
+                    exitGraceUntilMs = if (exitGraceUntilMs > 0L) {
+                        minOf(exitGraceUntilMs, quickExpiry)
+                    } else {
+                        quickExpiry
+                    }
+                    if (scoHoldUntilMs > quickExpiry) {
+                        scoHoldUntilMs = quickExpiry
+                    }
                 } else {
-                    quickExpiry
+                    // Phone locked while watched app was sitting idle -> clear stale foreground state
+                    foregroundApp = null
+                    foregroundEnteredAtMs = 0L
+                    baselineMarcoPoloMediaCount = 0
                 }
-                if (scoHoldUntilMs > quickExpiry) {
-                    scoHoldUntilMs = quickExpiry
-                }
-            } else {
-                // Phone locked while watched app was sitting idle -> clear stale foreground state
-                foregroundApp = null
-                foregroundEnteredAtMs = 0L
-                baselineMarcoPoloMediaCount = 0
             }
         } else if (interactive && !prevInteractive && fg != null) {
             foregroundEnteredAtMs = nowMs
@@ -167,12 +197,16 @@ class BridgePolicy {
             if (foregroundApp != matchedApp) {
                 val alreadyBridgingMatched =
                     backgroundLatchedApp == matchedApp ||
+                        carCardPausedApp == matchedApp ||
                         (graceApp == matchedApp && nowMs < exitGraceUntilMs)
                 if (!matchedApp.usesNativeAaMedia && !alreadyBridgingMatched) {
                     // Snapshot any pre-existing USAGE_MEDIA speech stream (e.g. Speechify AA or
                     // an audiobook already playing on Android Auto) so merely opening Marco Polo
                     // to read text chat never hijacks pre-existing AA speech playback.
                     baselineMarcoPoloMediaCount = countMarcoPoloEligibleMediaStreams(lastKnownPlaybacks)
+                }
+                if (carCardPaused && carCardPausedApp != matchedApp) {
+                    clearCarCardPause()
                 }
                 foregroundApp = matchedApp
                 foregroundEnteredAtMs = nowMs
@@ -185,8 +219,12 @@ class BridgePolicy {
             }
         } else {
             val prevFg = foregroundApp
+            val wasPausedOnCard = carCardPaused
+            if (wasPausedOnCard) {
+                clearCarCardPause()
+            }
             if (prevFg != null) {
-                val wasAutoHolding = computeAutoHold(nowMs)
+                val wasAutoHolding = computeAutoHold(nowMs) || wasPausedOnCard
                 foregroundApp = null
                 foregroundEnteredAtMs = 0L
                 suppressedForCurrentVisit = false
@@ -264,11 +302,12 @@ class BridgePolicy {
         }
 
         val nonNativeContextAllowed =
-            screenInteractive || externalAudioPlaying || backgroundLatchedApp != null || nowMs < exitGraceUntilMs
+            screenInteractive || externalAudioPlaying || carCardPaused || backgroundLatchedApp != null || nowMs < exitGraceUntilMs
         val mpContextApp = if (nonNativeContextAllowed) {
             listOfNotNull(
                 foregroundApp,
                 backgroundLatchedApp,
+                carCardPausedApp.takeIf { carCardPaused },
                 graceApp.takeIf { nowMs < exitGraceUntilMs }
             ).firstOrNull { !it.usesNativeAaMedia && config.isAppEnabled(it) }
         } else {
@@ -326,39 +365,47 @@ class BridgePolicy {
         }
 
         if (active) {
+            // If user resumed playback directly on the phone while paused from the car card,
+            // automatically clear car-card pause and re-engage Car Bluetooth!
+            clearCarCardPause()
             suppressedUntilPlayback = false
             scoHoldUntilMs = 0L
             foregroundEnteredAtMs = nowMs
             if (!previouslyActive) {
-                // Fresh clip or TTS paragraph started -> clear speakerphone reassertion window
                 resetReassertionBudget()
             }
             if (backgroundLatchedApp != null || foregroundApp != null) {
                 exitGraceUntilMs = 0L
             }
         } else if (previouslyActive) {
-            val fg = foregroundApp
-            val bg = backgroundLatchedApp
-            when {
-                fg != null && !fg.usesNativeAaMedia && screenInteractive && config.isAppEnabled(fg) -> {
-                    // User just finished a Marco Polo clip while still inside Marco Polo on an
-                    // unlocked screen: keep Car BT SCO & AA focus warm for marcoPoloClipHoldMs
-                    // (10s) so tapping the next video has zero 1.23s Gen5W call-mute, then
-                    // automatically release both if the user stops watching videos!
-                    val holdMs = maxOf(config.playbackGapGraceMs, config.marcoPoloClipHoldMs)
-                    graceApp = fg
-                    exitGraceUntilMs = nowMs + holdMs
-                    scoHoldUntilMs = nowMs + holdMs
-                }
-                bg != null && config.isAppEnabled(bg) -> {
-                    graceApp = bg
-                    exitGraceUntilMs = nowMs + config.playbackGapGraceMs
-                    scoHoldUntilMs = nowMs + config.playbackGapGraceMs
-                }
-                fg != null && config.isAppEnabled(fg) -> {
-                    graceApp = fg
-                    exitGraceUntilMs = nowMs + config.playbackGapGraceMs
-                    scoHoldUntilMs = nowMs + config.playbackGapGraceMs
+            if (carCardPaused) {
+                // Stream just paused due to tapping Pause on the car card -> keep SCO off while paused
+                scoHoldUntilMs = 0L
+                exitGraceUntilMs = 0L
+            } else {
+                val fg = foregroundApp
+                val bg = backgroundLatchedApp
+                when {
+                    fg != null && !fg.usesNativeAaMedia && screenInteractive && config.isAppEnabled(fg) -> {
+                        // User just finished a Marco Polo clip while still inside Marco Polo on an
+                        // unlocked screen: keep Car BT SCO & AA focus warm for marcoPoloClipHoldMs
+                        // (10s) so tapping the next video has zero 1.23s Gen5W call-mute, then
+                        // automatically release both if the user stops watching videos!
+                        val holdMs = maxOf(config.playbackGapGraceMs, config.marcoPoloClipHoldMs)
+                        graceApp = fg
+                        exitGraceUntilMs = nowMs + holdMs
+                        scoHoldUntilMs = nowMs + holdMs
+                    }
+                    bg != null && config.isAppEnabled(bg) -> {
+                        graceApp = bg
+                        exitGraceUntilMs = nowMs + config.playbackGapGraceMs
+                        scoHoldUntilMs = nowMs + config.playbackGapGraceMs
+                    }
+                    fg != null && config.isAppEnabled(fg) -> {
+                        graceApp = fg
+                        exitGraceUntilMs = nowMs + config.playbackGapGraceMs
+                        scoHoldUntilMs = nowMs + config.playbackGapGraceMs
+                    }
                 }
             }
         }
@@ -366,14 +413,68 @@ class BridgePolicy {
     }
 
     /**
+     * Pauses or resumes the active watched session from the Android Auto media player card.
+     * While `paused == true`, `shouldHoldBridge` remains true (keeping the Marco Polo card on the
+     * Android Auto screen in `STATE_PAUSED` with a `Play` button and keeping background AA music
+     * paused), while `shouldEngageBtCommRoute` drops to false so the car exits HFP call mode.
+     */
+    @Synchronized
+    fun setCarCardPaused(paused: Boolean, nowMs: Long): PolicySnapshot {
+        if (paused) {
+            val snapBefore = evaluate(nowMs)
+            val app = snapBefore.activeApp
+                ?: foregroundApp?.takeIf { config.isAppEnabled(it) }
+                ?: backgroundLatchedApp
+                ?: graceApp
+            carCardPaused = true
+            carCardPausedUntilMs = nowMs + CAR_CARD_PAUSE_TIMEOUT_MS
+            carCardPausedApp = app
+            scoHoldUntilMs = 0L
+            exitGraceUntilMs = 0L
+        } else if (carCardPaused) {
+            val resumedApp = carCardPausedApp ?: foregroundApp
+            clearCarCardPause()
+            suppressedForCurrentVisit = false
+            suppressedUntilPlayback = false
+            resetReassertionBudget()
+            if (resumedApp != null) {
+                graceApp = resumedApp
+            }
+            exitGraceUntilMs = maxOf(exitGraceUntilMs, nowMs + CAR_CARD_RESUME_WARM_MS)
+            scoHoldUntilMs = maxOf(scoHoldUntilMs, nowMs + CAR_CARD_RESUME_WARM_MS)
+        }
+        return evaluate(nowMs)
+    }
+
+    @Synchronized
+    fun isCarCardPaused(): Boolean = carCardPaused
+
+    /**
+     * Guards `MediaSessionCompat.Callback.onPlay()` against Android Auto's automatic startup
+     * media auto-resume (`t < 8s` after AA connect when no watched app is open), while allowing
+     * genuine Play taps on the Android Auto card whenever a watched app is open, paused, or after
+     * startup has completed.
+     */
+    @Synchronized
+    fun shouldAcceptCarCardPlay(nowMs: Long): Boolean {
+        pruneExpiredBackgroundState(nowMs)
+        if (carCardPaused) return true
+        if (foregroundApp != null || backgroundLatchedApp != null || nowMs < exitGraceUntilMs) {
+            return true
+        }
+        if (!aaConnected) return true
+        return (nowMs - aaConnectedAtMs) >= AA_STARTUP_AUTORESUME_GUARD_MS
+    }
+
+    /**
      * Called when another media app (e.g. user tapping Play on Spotify or Speechify on the
      * Android Auto screen) claims permanent `AUDIOFOCUS_GAIN`. Always yields cleanly — including
-     * clearing Manual Hold or inter-clip grace — so Car Audio Bridge never fights the driver's
-     * chosen media app or leaves the car stuck in HFP call mode.
+     * clearing Manual Hold, car-card pause, or inter-clip grace.
      */
     @Synchronized
     fun onMediaAudioFocusLost(nowMs: Long): PolicySnapshot {
         manualHoldActive = false
+        clearCarCardPause()
         backgroundLatchedApp = null
         graceApp = null
         exitGraceUntilMs = 0L
@@ -402,6 +503,7 @@ class BridgePolicy {
     @Synchronized
     fun setManualHold(enabled: Boolean, nowMs: Long): PolicySnapshot {
         manualHoldActive = enabled
+        clearCarCardPause()
         if (enabled) {
             suppressedForCurrentVisit = false
             suppressedUntilPlayback = false
@@ -504,20 +606,23 @@ class BridgePolicy {
     }
 
     private fun pruneExpiredBackgroundState(nowMs: Long) {
+        if (carCardPaused && carCardPausedUntilMs > 0L && nowMs >= carCardPausedUntilMs) {
+            clearCarCardPause()
+        }
         if (scoHoldUntilMs > 0L && nowMs >= scoHoldUntilMs) {
             scoHoldUntilMs = 0L
         }
-        if (backgroundLatchedApp != null && !externalAudioPlaying && nowMs >= exitGraceUntilMs) {
+        if (backgroundLatchedApp != null && !externalAudioPlaying && !carCardPaused && nowMs >= exitGraceUntilMs) {
             backgroundLatchedApp = null
         }
         if (exitGraceUntilMs > 0L && nowMs >= exitGraceUntilMs) {
             exitGraceUntilMs = 0L
-            if (!screenInteractive && !externalAudioPlaying) {
+            if (!screenInteractive && !externalAudioPlaying && !carCardPaused) {
                 // Screen locked and grace finished -> clear stale foreground state too
                 foregroundApp = null
                 foregroundEnteredAtMs = 0L
             }
-            if (foregroundApp == null && backgroundLatchedApp == null) {
+            if (foregroundApp == null && backgroundLatchedApp == null && !carCardPaused) {
                 graceApp = null
             }
         }
@@ -568,10 +673,12 @@ class BridgePolicy {
         val bg = backgroundLatchedApp?.takeIf { config.isAppEnabled(it) }
         val exitGraceRemaining = maxOf(0L, exitGraceUntilMs - nowMs)
         val scoGraceRemaining = maxOf(0L, scoHoldUntilMs - nowMs)
+        val pausedRemaining = if (carCardPaused) maxOf(0L, carCardPausedUntilMs - nowMs) else 0L
         val inGrace = exitGraceRemaining > 0L
 
         val manualAllowed = manualHoldActive && (!config.onlyWhenAndroidAutoConnected || aaConnected)
-        val rawWantHold = !inCall && (manualAllowed || autoHold)
+        val pausedAllowed = carCardPaused && pausedRemaining > 0L && (!config.onlyWhenAndroidAutoConnected || aaConnected)
+        val rawWantHold = !inCall && (manualAllowed || autoHold || pausedAllowed)
 
         val settleRemaining = if (rawWantHold && config.onlyWhenAndroidAutoConnected && aaConnected) {
             maxOf(0L, (aaConnectedAtMs + config.aaConnectSettleMs) - nowMs)
@@ -579,10 +686,12 @@ class BridgePolicy {
             0L
         }
         val shouldHold = rawWantHold && settleRemaining == 0L
+        val activeCarPause = shouldHold && pausedAllowed
 
         val idleFgRemaining = if (
             shouldHold &&
             !manualAllowed &&
+            !activeCarPause &&
             fg != null &&
             !fg.usesNativeAaMedia &&
             config.scoTiming == ScoTiming.ON_FOREGROUND &&
@@ -598,6 +707,7 @@ class BridgePolicy {
 
         val activeApp = when {
             !shouldHold -> null
+            activeCarPause -> carCardPausedApp ?: fg ?: bg ?: graceApp
             fg != null -> fg
             bg != null -> bg
             inGrace -> graceApp
@@ -609,13 +719,15 @@ class BridgePolicy {
         val scoActiveOrGrace = externalAudioPlaying || scoGraceRemaining > 0L
 
         val shouldBtComm = shouldHold &&
+            !activeCarPause &&
             config.routingMode == RoutingMode.SMART_AUTO &&
             (manualAllowed || fgImmediateSco || scoActiveOrGrace)
 
         val shouldSilentMedia = shouldHold &&
+            !activeCarPause &&
             (config.routingMode == RoutingMode.AA_MEDIA_HOLD_ONLY || !shouldBtComm)
 
-        val nextTimerMs = listOf(exitGraceRemaining, scoGraceRemaining, settleRemaining, idleFgRemaining)
+        val nextTimerMs = listOf(exitGraceRemaining, scoGraceRemaining, settleRemaining, idleFgRemaining, pausedRemaining)
             .filter { it > 0L }
             .minOrNull() ?: 0L
 
@@ -628,6 +740,8 @@ class BridgePolicy {
                 "Manual hold armed — finishing Android Auto startup"
             rawWantHold && settleRemaining > 0L ->
                 "$appLabel ready — finishing Android Auto startup"
+            activeCarPause ->
+                "$appLabel paused — tap Play on car screen to resume"
             manualAllowed -> "Manual hold active"
             autoHold && bg != null && externalAudioPlaying ->
                 "${bg.displayName} playing in background"
@@ -672,7 +786,8 @@ class BridgePolicy {
             inExitGrace = inGrace,
             graceRemainingMs = nextTimerMs,
             yieldingToPhoneCall = inCall,
-            reason = reason
+            reason = reason,
+            carCardPaused = activeCarPause
         )
     }
 
@@ -684,7 +799,7 @@ class BridgePolicy {
         val exitRem = maxOf(0L, exitGraceUntilMs - nowMs)
         return "aaConnected=$aaConnected(settleRem=${settleRem}ms), screenUnlocked=$screenInteractive, " +
             "extAudioPlaying=$externalAudioPlaying(mpMedia=$watchedAppMediaStreamActive, baselineSpeech=$baselineMarcoPoloMediaCount), " +
-            "audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
+            "carCardPaused=$carCardPaused, audioMode=${DiagnosticFormat.audioModeName(audioMode)}, " +
             "suppressedVisit=$suppressedForCurrentVisit, suppressedUntilPlay=$suppressedUntilPlayback, " +
             "reassertsInWindow=$recentReasserts/$MAX_REASSERTIONS_IN_WINDOW, " +
             "scoGraceRem=${scoRem}ms, exitGraceRem=${exitRem}ms"

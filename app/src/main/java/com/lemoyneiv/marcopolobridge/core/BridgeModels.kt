@@ -111,7 +111,8 @@ data class PolicySnapshot(
     val inExitGrace: Boolean,
     val graceRemainingMs: Long,
     val yieldingToPhoneCall: Boolean,
-    val reason: String
+    val reason: String,
+    val carCardPaused: Boolean = false
 ) {
     val targetAppForeground: Boolean
         get() = foregroundApp != null

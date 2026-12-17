@@ -86,6 +86,9 @@ class AudioBridgeController private constructor(context: Context) {
     }
 
     private var activeFocusRequest: AudioFocusRequest? = null
+    private var pauseOverlayFocusRequest: AudioFocusRequest? = null
+    private var pausedActiveStream: Boolean = false
+    private var suppressMediaFocusUntilMs: Long = 0L
     private var focusYieldedToApp: WatchedApp? = null
     private var commRouteEngaged: Boolean = false
     private var btScoAudioConnected: Boolean = false
@@ -100,6 +103,12 @@ class AudioBridgeController private constructor(context: Context) {
     private var lastNullTargetLogAtMs: Long = 0L
 
     private val graceReconcileRunnable = Runnable { reconcile() }
+    private val unsuppressFocusRunnable = Runnable {
+        if (suppressMediaFocusUntilMs > 0L && now() >= suppressMediaFocusUntilMs) {
+            suppressMediaFocusUntilMs = 0L
+            reconcile()
+        }
+    }
     private val debouncedSpeakerRecoveryRunnable = Runnable { recoverFromSpeakerOverride() }
     private val followUpEarlyRunnable = Runnable { verifyAndReassertBtRoute("followUp180ms") }
     private val followUpLateRunnable = Runnable {
@@ -120,6 +129,7 @@ class AudioBridgeController private constructor(context: Context) {
     private val competingMediaFocusRunnable = Runnable {
         val snap = policy.evaluate(now())
         if (snap.shouldHoldBridge &&
+            !snap.carCardPaused &&
             focusYieldedToApp == null &&
             policy.isWatchedAppMediaStreamActive() &&
             policy.hasConcurrentOtherMediaPlayback()
@@ -143,17 +153,17 @@ class AudioBridgeController private constructor(context: Context) {
         }
     }
 
-    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    private fun handleActiveFocusChange(focusChange: Int) {
         val snapBefore = policy.evaluate(now())
         diagnostics.log(
             "FOCUS",
-            "onAudioFocusChange=${DiagnosticFormat.audioFocusName(focusChange)} (hold=${snapBefore.shouldHoldBridge}, btComm=${snapBefore.shouldEngageBtCommRoute}, fg=${snapBefore.foregroundApp}, manual=${snapBefore.manualHold}, extAudio=${policy.isExternalAudioPlaying()})"
+            "onAudioFocusChange=${DiagnosticFormat.audioFocusName(focusChange)} (hold=${snapBefore.shouldHoldBridge}, carPaused=${snapBefore.carCardPaused}, btComm=${snapBefore.shouldEngageBtCommRoute}, fg=${snapBefore.foregroundApp}, manual=${snapBefore.manualHold}, extAudio=${policy.isExternalAudioPlaying()})"
         )
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
             abandonMediaFocus("AUDIOFOCUS_LOSS")
             val snap = policy.evaluate(now())
             val fg = snap.foregroundApp
-            if (!snap.manualHold && fg != null && (!fg.usesNativeAaMedia || policy.isExternalAudioPlaying())) {
+            if (!snap.manualHold && !snap.carCardPaused && fg != null && (!fg.usesNativeAaMedia || policy.isExternalAudioPlaying())) {
                 // Either Marco Polo just requested AUDIOFOCUS_GAIN ~50ms before starting its next
                 // video clip, or a watched app claimed focus mid-stream -> keep Car Bluetooth warm
                 // and verify in 450ms whether watched playback/recording is active (so pressing
@@ -168,13 +178,33 @@ class AudioBridgeController private constructor(context: Context) {
                 mainHandler.postDelayed(focusLossVerifyRunnable, 450L)
             } else {
                 // Driver started an Android Auto media app (e.g. tapped Play on Spotify or Speechify AA) ->
-                // always yield cleanly, including Manual Hold or background grace!
+                // always yield cleanly, including Manual Hold, car-card pause, or background grace!
                 diagnostics.log("FOCUS", "Yielding bridge hold to external media focus owner")
                 mainHandler.removeCallbacks(focusLossVerifyRunnable)
+                pausedActiveStream = false
+                abandonPauseOverlayFocus("activeFocus.AUDIOFOCUS_LOSS")
                 focusYieldedToApp = null
                 policy.onMediaAudioFocusLost(now())
                 reconcile()
             }
+        }
+    }
+
+    private fun handlePauseOverlayFocusChange(focusChange: Int) {
+        val snapBefore = policy.evaluate(now())
+        diagnostics.log(
+            "FOCUS",
+            "pauseOverlay onAudioFocusChange=${DiagnosticFormat.audioFocusName(focusChange)} (carPaused=${snapBefore.carCardPaused}, pausedActiveStream=$pausedActiveStream)"
+        )
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            // Driver pressed Play on an Android Auto media app (e.g. Spotify) while Marco Polo was paused
+            pausedActiveStream = false
+            abandonPauseOverlayFocus("pauseOverlay.AUDIOFOCUS_LOSS")
+            abandonMediaFocus("pauseOverlay.AUDIOFOCUS_LOSS")
+            mainHandler.removeCallbacks(focusLossVerifyRunnable)
+            focusYieldedToApp = null
+            policy.onMediaAudioFocusLost(now())
+            reconcile()
         }
     }
 
@@ -218,6 +248,10 @@ class AudioBridgeController private constructor(context: Context) {
                 logPlayback = true,
                 logRecording = false
             )
+            if (policy.isExternalAudioPlaying() && suppressMediaFocusUntilMs > 0L) {
+                suppressMediaFocusUntilMs = 0L
+                mainHandler.removeCallbacks(unsuppressFocusRunnable)
+            }
             reconcile()
 
             // Whenever Marco Polo starts or switches to a new video clip (even if the previous
@@ -231,7 +265,9 @@ class AudioBridgeController private constructor(context: Context) {
                 } else {
                     logNullTargetIfNeeded("playbackActiveRefresh")
                 }
-            } else if (prevSnap.shouldHoldBridge != nextSnap.shouldHoldBridge) {
+            } else if (prevSnap.shouldHoldBridge != nextSnap.shouldHoldBridge ||
+                prevSnap.carCardPaused != nextSnap.carCardPaused
+            ) {
                 publishStatus()
             }
         }
@@ -493,6 +529,12 @@ class AudioBridgeController private constructor(context: Context) {
     fun setManualHold(enabled: Boolean, source: String = "app") {
         mainHandler.post {
             diagnostics.log("MANUAL", "setManualHold($enabled) from source=$source")
+            if (!enabled && (pausedActiveStream || policy.isWatchedAppMediaStreamActive())) {
+                pausedActiveStream = false
+                suppressMediaFocusUntilMs = 0L
+                mainHandler.removeCallbacks(unsuppressFocusRunnable)
+                evictWatchedPlayerAndAbandonPauseOverlay(source)
+            }
             policy.setManualHold(enabled, now())
             reconcile()
         }
@@ -500,11 +542,107 @@ class AudioBridgeController private constructor(context: Context) {
 
     fun toggleManualHold(source: String = "app") {
         mainHandler.post {
+            val snapBefore = policy.evaluate(now())
+            if (snapBefore.shouldHoldBridge && (pausedActiveStream || policy.isWatchedAppMediaStreamActive())) {
+                pausedActiveStream = false
+                suppressMediaFocusUntilMs = 0L
+                mainHandler.removeCallbacks(unsuppressFocusRunnable)
+                evictWatchedPlayerAndAbandonPauseOverlay(source)
+            }
             val nextSnap = policy.toggleManualHold(now())
             diagnostics.log(
                 "MANUAL",
                 "toggleManualHold from source=$source -> manualHold=${nextSnap.manualHold}, shouldHold=${nextSnap.shouldHoldBridge}"
             )
+            reconcile()
+        }
+    }
+
+    fun onCarCardPauseRequested(source: String = "aaCard.onPause") {
+        mainHandler.post {
+            val t = now()
+            val snap = policy.evaluate(t)
+            diagnostics.log(
+                "AA_CARD",
+                "onCarCardPauseRequested($source): hold=${snap.shouldHoldBridge}, carPaused=${snap.carCardPaused}, manual=${snap.manualHold}, extAudio=${policy.isExternalAudioPlaying()}, active=${snap.activeApp}"
+            )
+            if (snap.carCardPaused) return@post
+            val canPauseWatchedSession =
+                policy.isExternalAudioPlaying() ||
+                    (snap.shouldHoldBridge && !snap.manualHold && snap.activeApp != null)
+            if (canPauseWatchedSession) {
+                pausedActiveStream = policy.isExternalAudioPlaying()
+                requestPauseOverlayFocus(source)
+                policy.setCarCardPaused(true, now())
+                reconcile()
+            } else {
+                pausedActiveStream = false
+                abandonPauseOverlayFocus("$source.idle")
+                policy.setManualHold(false, now())
+                reconcile()
+            }
+        }
+    }
+
+    fun onCarCardPlayRequested(source: String = "aaCard.onPlay") {
+        mainHandler.post {
+            val t = now()
+            if (!policy.shouldAcceptCarCardPlay(t)) {
+                diagnostics.log(
+                    "AA_CARD",
+                    "Ignored automatic AA startup onPlay($source) within ${BridgePolicy.AA_STARTUP_AUTORESUME_GUARD_MS}ms guard | ${policy.debugStateSummary(t)}"
+                )
+                return@post
+            }
+            if (policy.isCarCardPaused()) {
+                diagnostics.log("AA_CARD", "Resuming car-paused session ($source, pausedActiveStream=$pausedActiveStream)")
+                pausedActiveStream = false
+                suppressMediaFocusUntilMs = t + 1_500L
+                mainHandler.removeCallbacks(unsuppressFocusRunnable)
+                mainHandler.postDelayed(unsuppressFocusRunnable, 1_550L)
+                policy.setCarCardPaused(false, t)
+                // Engage Car Bluetooth HFP route FIRST without pushing a new media focus request
+                // above pauseOverlayFocusRequest, then pop pauseOverlayFocusRequest so Marco Polo
+                // receives AUDIOFOCUS_GAIN directly onto the active Car Bluetooth route.
+                reconcile(keepPauseOverlayTemporarily = true)
+                abandonPauseOverlayFocus("carCardResume")
+            } else {
+                diagnostics.log("AA_CARD", "Activating Manual Hold via onPlay($source)")
+                policy.setManualHold(true, t)
+                reconcile()
+            }
+        }
+    }
+
+    fun onCarCardTogglePlayPauseRequested(source: String = "aaCard.toggle") {
+        mainHandler.post {
+            val snap = policy.evaluate(now())
+            if (snap.shouldHoldBridge && !snap.carCardPaused) {
+                onCarCardPauseRequested("$source.pause")
+            } else {
+                onCarCardPlayRequested("$source.play")
+            }
+        }
+    }
+
+    fun onCarCardReleaseRequested(source: String) {
+        mainHandler.post {
+            val shouldEvictWatchedPlayer =
+                (pausedActiveStream && !policy.isExternalAudioPlaying()) ||
+                    policy.isWatchedAppMediaStreamActive()
+            diagnostics.log(
+                "MANUAL",
+                "onCarCardReleaseRequested($source): evictWatchedPlayer=$shouldEvictWatchedPlayer, pausedActiveStream=$pausedActiveStream, mpMedia=${policy.isWatchedAppMediaStreamActive()}"
+            )
+            pausedActiveStream = false
+            suppressMediaFocusUntilMs = 0L
+            mainHandler.removeCallbacks(unsuppressFocusRunnable)
+            if (shouldEvictWatchedPlayer) {
+                evictWatchedPlayerAndAbandonPauseOverlay(source)
+            } else {
+                abandonPauseOverlayFocus(source)
+            }
+            policy.setManualHold(false, now())
             reconcile()
         }
     }
@@ -530,7 +668,7 @@ class AudioBridgeController private constructor(context: Context) {
             val snap = policy.evaluate(t)
             diagnostics.log(
                 "MARKER",
-                "User diagnostic snapshot ($source) | hold=${snap.shouldHoldBridge}, btComm=${snap.shouldEngageBtCommRoute}, fg=${snap.foregroundApp}, manual=${snap.manualHold}, reason=\"${snap.reason}\" | ${policy.debugStateSummary(t)} | ${diagnostics.compactLiveAudioSummary(silentPlayer.describeTracks())}"
+                "User diagnostic snapshot ($source) | hold=${snap.shouldHoldBridge}, carPaused=${snap.carCardPaused}, btComm=${snap.shouldEngageBtCommRoute}, fg=${snap.foregroundApp}, manual=${snap.manualHold}, reason=\"${snap.reason}\" | ${policy.debugStateSummary(t)} | ${diagnostics.compactLiveAudioSummary(silentPlayer.describeTracks())}"
             )
         }
     }
@@ -553,20 +691,21 @@ class AudioBridgeController private constructor(context: Context) {
         )
     }
 
-    private fun reconcile() {
+    private fun reconcile(keepPauseOverlayTemporarily: Boolean = false) {
         val t = now()
         val cfg = preferences.config.value
         val snap = policy.evaluate(t)
 
         val policySig =
-            "${snap.shouldHoldBridge}|${snap.shouldEngageBtCommRoute}|${snap.shouldPlaySilentMediaKeepalive}|" +
-                "${snap.activeApp}|${snap.foregroundApp}|${snap.backgroundLatchedApp}|${snap.manualHold}|" +
-                "${snap.inExitGrace}|${snap.yieldingToPhoneCall}|${snap.reason}"
+            "${snap.shouldHoldBridge}|${snap.carCardPaused}|${snap.shouldEngageBtCommRoute}|" +
+                "${snap.shouldPlaySilentMediaKeepalive}|${snap.activeApp}|${snap.foregroundApp}|" +
+                "${snap.backgroundLatchedApp}|${snap.manualHold}|${snap.inExitGrace}|" +
+                "${snap.yieldingToPhoneCall}|${snap.reason}"
         if (policySig != lastLoggedPolicySig) {
             lastLoggedPolicySig = policySig
             diagnostics.log(
                 "POLICY",
-                "hold=${snap.shouldHoldBridge}, btComm=${snap.shouldEngageBtCommRoute}, silentMedia=${snap.shouldPlaySilentMediaKeepalive}, active=${snap.activeApp}, fg=${snap.foregroundApp}, bg=${snap.backgroundLatchedApp}, manual=${snap.manualHold}, inGrace=${snap.inExitGrace}(${snap.graceRemainingMs}ms), inCall=${snap.yieldingToPhoneCall}, reason=\"${snap.reason}\" | ${policy.debugStateSummary(t)}"
+                "hold=${snap.shouldHoldBridge}, carPaused=${snap.carCardPaused}, btComm=${snap.shouldEngageBtCommRoute}, silentMedia=${snap.shouldPlaySilentMediaKeepalive}, active=${snap.activeApp}, fg=${snap.foregroundApp}, bg=${snap.backgroundLatchedApp}, manual=${snap.manualHold}, inGrace=${snap.inExitGrace}(${snap.graceRemainingMs}ms), inCall=${snap.yieldingToPhoneCall}, reason=\"${snap.reason}\" | ${policy.debugStateSummary(t)}"
             )
         }
 
@@ -575,12 +714,22 @@ class AudioBridgeController private constructor(context: Context) {
             mainHandler.postDelayed(graceReconcileRunnable, snap.graceRemainingMs + 60L)
         }
 
+        if (!snap.carCardPaused && !keepPauseOverlayTemporarily && (pauseOverlayFocusRequest != null || pausedActiveStream)) {
+            val evictPaused = pausedActiveStream && !policy.isExternalAudioPlaying()
+            pausedActiveStream = false
+            if (evictPaused) {
+                evictWatchedPlayerAndAbandonPauseOverlay("pauseCleared")
+            } else {
+                abandonPauseOverlayFocus("pauseCleared")
+            }
+        }
+
         if (snap.shouldHoldBridge) {
             if (snap.manualHold || (focusYieldedToApp != null && snap.activeApp != focusYieldedToApp)) {
                 focusYieldedToApp = null
             }
             acquireWakeLockIfNeeded()
-            if (focusYieldedToApp == null) {
+            if (!snap.carCardPaused && !keepPauseOverlayTemporarily && t >= suppressMediaFocusUntilMs && focusYieldedToApp == null) {
                 if (!policy.isWatchedAppMediaStreamActive()) {
                     mainHandler.removeCallbacks(competingMediaFocusRunnable)
                     requestMediaFocusIfNeeded(cfg, "reconcileHold")
@@ -590,9 +739,13 @@ class AudioBridgeController private constructor(context: Context) {
                 } else {
                     mainHandler.removeCallbacks(competingMediaFocusRunnable)
                 }
+            } else {
+                mainHandler.removeCallbacks(competingMediaFocusRunnable)
             }
         } else {
             focusYieldedToApp = null
+            suppressMediaFocusUntilMs = 0L
+            mainHandler.removeCallbacks(unsuppressFocusRunnable)
             cancelPendingRouteChecks()
             mainHandler.removeCallbacks(competingMediaFocusRunnable)
             mainHandler.removeCallbacks(focusLossVerifyRunnable)
@@ -631,6 +784,7 @@ class AudioBridgeController private constructor(context: Context) {
         BridgeMediaBrowserService.syncWithBridgeState(
             appContext,
             snap.shouldHoldBridge,
+            snap.carCardPaused,
             snap.activeApp?.displayName,
             snap.reason
         )
@@ -855,7 +1009,8 @@ class AudioBridgeController private constructor(context: Context) {
             val prevComm = audioManager.communicationDevice
             val prevMode = audioManager.mode
             audioManager.clearCommunicationDevice()
-            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            val curMode = audioManager.mode
+            if (curMode != AudioManager.MODE_IN_CALL && curMode != AudioManager.MODE_RINGTONE) {
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
             diagnostics.log(
@@ -884,12 +1039,20 @@ class AudioBridgeController private constructor(context: Context) {
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
+            var reqRef: AudioFocusRequest? = null
+            val listener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+                if (reqRef == null || activeFocusRequest !== reqRef) {
+                    return@OnAudioFocusChangeListener
+                }
+                handleActiveFocusChange(focusChange)
+            }
             val req = AudioFocusRequest.Builder(gainType)
                 .setAudioAttributes(attrs)
                 .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
+                .setOnAudioFocusChangeListener(listener, mainHandler)
                 .build()
+            reqRef = req
             val res = audioManager.requestAudioFocus(req)
             if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 activeFocusRequest = req
@@ -910,6 +1073,90 @@ class AudioBridgeController private constructor(context: Context) {
         runCatching {
             val res = audioManager.abandonAudioFocusRequest(req)
             diagnostics.log("FOCUS", "abandonAudioFocusRequest($source) -> ${DiagnosticFormat.audioFocusResultName(res)}")
+        }
+    }
+
+    private fun requestPauseOverlayFocus(source: String) {
+        abandonPauseOverlayFocus("$source.replace")
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            var reqRef: AudioFocusRequest? = null
+            val listener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+                if (reqRef == null || pauseOverlayFocusRequest !== reqRef) {
+                    return@OnAudioFocusChangeListener
+                }
+                handlePauseOverlayFocusChange(focusChange)
+            }
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(listener, mainHandler)
+                .build()
+            reqRef = req
+            val res = audioManager.requestAudioFocus(req)
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                pauseOverlayFocusRequest = req
+            }
+            diagnostics.log(
+                "FOCUS",
+                "requestPauseOverlayFocus($source, AUDIOFOCUS_GAIN_TRANSIENT) -> ${DiagnosticFormat.audioFocusResultName(res)}"
+            )
+        }.onFailure { e ->
+            Log.w(TAG, "Failed requesting pause overlay focus", e)
+            diagnostics.log("FOCUS", "requestPauseOverlayFocus($source) FAILED: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun abandonPauseOverlayFocus(source: String) {
+        val req = pauseOverlayFocusRequest ?: return
+        pauseOverlayFocusRequest = null
+        runCatching {
+            val res = audioManager.abandonAudioFocusRequest(req)
+            diagnostics.log("FOCUS", "abandonPauseOverlayFocus($source) -> ${DiagnosticFormat.audioFocusResultName(res)}")
+        }
+    }
+
+    /**
+     * Used when releasing the bridge while Marco Polo is actively playing or sitting in transient
+     * car-card pause (`AUDIOFOCUS_LOSS_TRANSIENT`), so Marco Polo receives permanent
+     * `AUDIOFOCUS_LOSS` and stays paused instead of unpausing onto the phone speaker.
+     */
+    private fun evictWatchedPlayerAndAbandonPauseOverlay(source: String) {
+        val oldPause = pauseOverlayFocusRequest
+        pauseOverlayFocusRequest = null
+        val oldActive = activeFocusRequest
+        activeFocusRequest = null
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val evictReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener({ }, mainHandler)
+                .build()
+            val res = audioManager.requestAudioFocus(evictReq)
+            if (oldPause != null) {
+                audioManager.abandonAudioFocusRequest(oldPause)
+            }
+            if (oldActive != null) {
+                audioManager.abandonAudioFocusRequest(oldActive)
+            }
+            audioManager.abandonAudioFocusRequest(evictReq)
+            diagnostics.log(
+                "FOCUS",
+                "evictWatchedPlayerFocus($source, AUDIOFOCUS_GAIN) -> ${DiagnosticFormat.audioFocusResultName(res)}"
+            )
+        }.onFailure { e ->
+            diagnostics.log("FOCUS", "evictWatchedPlayerFocus($source) FAILED: ${e.javaClass.simpleName}: ${e.message}")
+            if (oldPause != null) runCatching { audioManager.abandonAudioFocusRequest(oldPause) }
+            if (oldActive != null) runCatching { audioManager.abandonAudioFocusRequest(oldActive) }
         }
     }
 

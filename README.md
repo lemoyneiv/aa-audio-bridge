@@ -12,8 +12,11 @@ When connected to Wireless Android Auto on a Pixel phone:
 
 1. **Unlocked Phone-Display & Projection-Scoped Detection (`Display.DEFAULT_DISPLAY` + Keyguard Check)**:
    - Uses a privacy-minimal `AccessibilityService` (`canRetrieveWindowContent="false"`, `TYPE_WINDOW_STATE_CHANGED` with `notificationTimeout="0"`) filtered strictly to `Display.DEFAULT_DISPLAY` alongside `KeyguardManager` and Jetpack `CarConnection` (`content://androidx.car.app.connection`) so Android Auto's virtual car display (`CarVirtualDeviceActivity` / car-screen Maps & Gearhead overlays), lockscreen wakes, and floating bubbles never clobber the phone's foreground app state.
-2. **Preserves Android Auto's Active Media Card & Native Speechify AA Playback**:
-   - Keeps its `MediaSession` passive (`STATE_NONE`) so Gearhead never evicts Spotify / YouTube Music / Speechify from the car screen.
+2. **Interactive Android Auto Player Card (`Pause` / `Play` / `Release Audio`) & Native Speechify AA Preservation**:
+   - Whenever Marco Polo (or a non-AA voice stream) is active, activates a live Android Auto Coolwalk player card (**`Marco Polo Audio Active`**) with working **Pause**, **Play**, and **Release Audio** controls:
+     - **Pause** pauses Marco Polo playback in place (via transient `AudioFocusRequest` overlay) and exits Car Bluetooth HFP call mode while keeping **`Marco Polo (Paused)`** ready on the car screen.
+     - **Play** re-opens Car Bluetooth HFP and unpauses Marco Polo right where it left off (or auto-syncs if resumed directly on the phone).
+     - **Release Audio** stops/yields the bridge immediately and resets `mediaSession.isActive = false` (`STATE_NONE`, guarded against `8 s` startup auto-resume) so Spotify / YouTube Music / Speechify AA reclaim the car's media card.
    - **Speechify** exposes its own native Android Auto `USAGE_MEDIA` player (`CONTENT_TYPE_SPEECH`, streamed over AA Wi-Fi at 48 kHz), so `Car Audio Bridge` stays completely passive for Speechify's `USAGE_MEDIA` streams and only bridges non-AA accessibility/voice streams.
 3. **Seamless Multi-Video & Recording Marco Polo Routing (`SMART_AUTO`)**:
    - Stays passive while reading Marco Polo text chat (even if Spotify or Speechify AA is playing in the background), then detects Marco Polo's `USAGE_MEDIA` (`CONTENT_TYPE_SPEECH` / `CONTENT_TYPE_MOVIE`) playback and `CAMCORDER` / `MIC` video recording, engaging `MODE_IN_COMMUNICATION` + `setCommunicationDevice(carBtDevice)` so AOSP `Engine::remapStrategyFromContext` routes Marco Polo over Car Bluetooth HFP (`TYPE_BLUETOOTH_SCO` / `TYPE_BLE_HEADSET`).
@@ -30,13 +33,13 @@ When connected to Wireless Android Auto on a Pixel phone:
 
 ## One-Time Pixel 8 Setup (~60 Seconds)
 
-1. **Install the APK** (`car-audio-bridge-v1.5.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
+1. **Install the APK** (`car-audio-bridge-v1.6.0.apk`) on the Pixel 8 (or run `adb install -r app/build/outputs/apk/release/app-release.apk`).
 2. Open **Car Audio Bridge** and follow the setup card:
    - **Step 1 — Grant Permissions**: Tap **Grant Permissions** to allow **Nearby devices** (`BLUETOOTH_CONNECT`) and **Notifications**.
    - **Step 2 — Enable Auto-Detect (Accessibility)**:
      - *Note for sideloaded APKs on Pixel (Android 13+)*: If the Accessibility toggle says **"Restricted setting"**, tap **1. App Info** in the app → tap the top-right **⋮** menu → tap **Allow restricted settings**, then tap **2. Accessibility** and turn on **Car Audio Bridge**. *(Installing via `adb install` skips Android's restricted-setting step automatically.)*
    - **Step 3 — Unrestricted Battery**: Tap **Open App Battery Settings** → **App battery usage** → select **Unrestricted**.
-   - **Step 4 — Optional Android Auto Car Screen Tile**: To also show manual Hold/Release browse items directly on the Ioniq 5's Android Auto screen, open **Android Auto Settings** → scroll to the bottom and tap **Version** 10 times → tap top-right **⋮** → **Developer settings** → check **Unknown sources**.
+   - **Step 4 — Enable Android Auto Unknown Sources**: So Android Auto displays the **Marco Polo Audio Active** player card and controls on the Ioniq 5 screen, open **Android Auto Settings** → scroll to the bottom and tap **Version** 10 times → tap top-right **⋮** → **Developer settings** → check **Unknown sources**.
 
 You can also add the **Car Audio Bridge** Quick Settings tile in the Pixel notification shade for 1-tap manual control anytime.
 
